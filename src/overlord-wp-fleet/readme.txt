@@ -4,7 +4,7 @@ Tags: ai, mcp, security, smtp, gutenberg
 Requires at least: 6.0
 Tested up to: 7.0
 Requires PHP: 8.3
-Stable tag: 2.1.0
+Stable tag: 2.2.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -15,7 +15,7 @@ Signed, tiered remote management for WordPress with free SMTP, email templates, 
 * Every request to this site is signed with Ed25519 by the master you paired with, carries a timestamp and a one-time nonce, and is rejected if the signature, the clock window (60 seconds) or the nonce is wrong. Replays are rejected. Responses are signed too.
 * There is no shared token, no password and no IP allowlist. A leaked database cannot sign requests: the site's private key is encrypted with a key derived from wp-config.php salts. The plugin refuses to create keys when the salts are missing or default.
 * Pairing needs a one-time code from the Fleet panel, plus a master key fingerprint you paste with it. You see exactly what is sent (a consent screen) before it goes out. Re-pairing a paired site is refused: you must Unpair here AND revoke it in the master.
-* A tier cap that you control limits what the master can do, whatever it asks for. You approve it once, on the pairing consent screen, which states the tier being granted; you can lower it, open or close a timed god window, or unpair in Settings > Overlord WP Fleet at any time:
+* A tier cap that you control limits what the master can do, whatever it asks for. You approve it once, on the pairing consent screen, which states the tier being granted; you can lower it, open or close a timed god window, or unpair in Overlord Fleet > Settings at any time:
   * T0 read only
   * T1 safe edits (content, media, SEO fields). Every change is a two-step confirm: the first call only returns a plan and a short-lived token, the second call with that token applies it.
   * T2 structural: deactivate or delete plugins and themes (never the legacy wp-mcp-bridge plugin, see Uninstall), users, options, search-replace, cron, cache purge
@@ -37,7 +37,19 @@ Overlord WP Fleet lets an AI agent or a fleet panel manage a WordPress site thro
 * Operations: updates status, PHP error logs, a fatal-error drop-in, signed self-update of this plugin.
 * Gutenberg tools: parse block markup, validate it against the block types registered on the site, list block patterns, insert blocks into a post.
 * Mail: SMTP settings with an encrypted password that is never shown, a test mail, and an email template manager with preview and test send.
-* AI agent connect: the settings page and a read-only tool show the MCP URL and ready-to-paste snippets for Claude Code, Cursor and other MCP clients. No secret is shown.
+* AI agent connect: the AI agent page and a read-only tool show the MCP URL and ready-to-paste snippets for Claude Code, Cursor and other MCP clients. No stored secret is shown.
+
+**In wp-admin: the Overlord Fleet menu**
+
+Everything below also works from wp-admin, for administrators (manage_options), without the master:
+
+* Dashboard: pairing status, site id, tier cap, last heartbeat, plugin version and latest signed release, a live security summary, SMTP status, and links to this site in your Fleet panel.
+* SMTP: server, port, encryption, login, From address, and a test email. The password field is write-only.
+* Email templates: create, edit, delete, preview (in a sandboxed frame) and send a test with placeholder values.
+* Security: the audit, the core file check (only when you press the button), hardening switches and the failed-login lockout.
+* Gutenberg: the registered block patterns and a block markup validator.
+* AI agent: MCP connect snippets and, on a paired site, site agent keys: tokens that work for this site only, up to the tier you choose (never above the site cap). A new key's token is shown once and is not stored on the site.
+* Settings: connection, pairing, tier cap, god window, unpair, updates and the request log. The old Settings > Overlord WP Fleet address still works and opens this page.
 
 **Free security tools (no account, no subscription)**
 
@@ -54,15 +66,15 @@ REST namespace: `/wp-json/ovp/v1/`. Every route verifies the signed envelope and
 
 = Does it work without a master? =
 
-The plugin is inert until you pair it: no signed request is accepted and nothing is sent. The free security and mail tools are driven by the master (or a local agent), so pair the site first.
+The plugin is inert until you pair it: no signed request is accepted and nothing is sent. The security, SMTP, email template and Gutenberg pages in the Overlord Fleet menu work without pairing. The master (or a local agent) needs a paired site, and so do site agent keys.
 
 = Is the SMTP password safe? =
 
-It is stored encrypted with a key derived from your wp-config.php salts, in its own option, and no route, log line or error message returns it. If your salts are missing or default the plugin refuses to store it.
+It is stored encrypted with a key derived from your wp-config.php salts, in its own option, and no route, page, log line or error message returns it. The SMTP page never fills the password field: leave it empty to keep the stored one. If your salts are missing or default the plugin refuses to store it.
 
 = How do I connect Claude Code or Cursor? =
 
-Open Settings > Overlord WP Fleet, section "Connect an AI agent". Create a personal API token in the Fleet panel and paste it in place of YOUR_FLEET_API_TOKEN in the snippet. The agent talks to the master, never to this site directly.
+Open Overlord Fleet > AI agent. On a paired site, create a site agent key there: the token is shown once, with the Claude Code and Cursor snippets already filled in, and it works for this site only. Or create a personal API token in the Fleet panel and paste it in place of YOUR_FLEET_API_TOKEN in the snippet. The agent talks to the master, never to this site directly.
 
 = What can the master change on my site? =
 
@@ -74,12 +86,12 @@ Disabling XML-RPC stops the WordPress mobile app, Jetpack and pingbacks. The X-F
 
 = Does the plugin send data to third parties? =
 
-Three things, all described in the security section above. The core file check contacts api.wordpress.org, only when you run it. After pairing, a signed heartbeat goes to the master or relay you configured. By default (Settings > Overlord WP Fleet can turn it off) the plugin reads the signed release index on GitHub to update itself.
+Three things, all described in the security section above. The core file check contacts api.wordpress.org, only when you run it. After pairing, a signed heartbeat goes to the master or relay you configured. By default (Overlord Fleet > Settings can turn it off) the plugin reads the signed release index on GitHub to update itself.
 
 == Installation ==
 
 1. Upload and activate the plugin.
-2. Settings > Overlord WP Fleet: choose the mode and enter the master (or relay) URL, save.
+2. Overlord Fleet > Settings (in the wp-admin menu): choose the mode and enter the master (or relay) URL, save.
 3. In the Fleet panel, add the site and copy the pairing string. Paste it into the plugin, review, approve.
 4. Check the tier on the consent screen before you approve; it is the cap from then on. Lower it here whenever you want.
 
@@ -87,7 +99,7 @@ Three things, all described in the security section above. The core file check c
 
 Plugin folder and slug changed (`overlord-wp-fleet`), so WordPress treats this as a new plugin. Both plugins can be active at the same time (every class and constant here is `Ovp_*` / `OVP_*`, the old ones are `MCP_Bridge_*` / `WP_MCP_BRIDGE_*`), so a site can stay controlled by the old bridge while it is migrated. While the old plugin is active this plugin leaves its token, hop and enroll options and its drop-in files alone.
 
-Manual migration: activate this plugin, pair it in Settings > Overlord WP Fleet, then deactivate and delete the old one. If the old plugin is not active, its bearer token, hop token and enroll state are deleted on first load, the old out-of-band hash files are removed, the old `mcp-bridge/v1` API answers 410, and the settings page asks you to pair. The emergency out-of-band endpoint of 1.x is disabled in 2.0.
+Manual migration: activate this plugin, pair it in Overlord Fleet > Settings, then deactivate and delete the old one. If the old plugin is not active, its bearer token, hop token and enroll state are deleted on first load, the old out-of-band hash files are removed, the old `mcp-bridge/v1` API answers 410, and the settings page asks you to pair. The emergency out-of-band endpoint of 1.x is disabled in 2.0.
 
 Unattended migration (autopair): a master that already manages the site installs this plugin and stores ONE option, `ovp_autopair`, as a JSON string or array `{code, fp, master_url, expires, mode?, relay_url?, relay_token?}`. The pairing string parts are the usual one-time code and master fingerprint; `expires` is a Unix time at most 15 minutes ahead. On plugin activation, and on wp-admin requests at most once a minute, the option is consumed: it is deleted first (so it is one-shot, whatever happens), then the normal pairing runs with consent implied. Writing that option already needs administrator-level access to the site, so the consent screen is skipped; the fingerprint pin, proof of possession and master signature checks are unchanged, and a paired site is never re-bound. The code is never stored or logged; the outcome (without secrets) shows in the settings page status panel. Pairing never touches the old plugin: it keeps serving the site until the master retires it with the signed `fleet/legacy-retire` route (T3), which deactivates it, wipes its token, hop and enroll options, and deletes its files only when asked (never this plugin's own directory).
 
@@ -98,6 +110,9 @@ PHP: this plugin needs PHP 8.3. On an older PHP it loads nothing and shows an ad
 Deleting the plugin removes only what it created: its own `ovp_*` options, its replay table, its scheduled events and, once the old 1.x plugin (wp-mcp-bridge) is no longer active, the 1.x credentials (`mcp_bridge_*` options) and the fatal-error drop-ins and state files that carry this plugin's marker. It never deletes, trashes or reassigns a post, page, attachment, menu, term or user. The `mcp_bridge_service` account and everything it authored stay; remove the account by hand in Users if you want to (WordPress then asks where its content goes). Deactivating the plugin only stops its scheduled events.
 
 == Upgrade Notice ==
+
+= 2.2.0 =
+2.2.0: a new top-level "Overlord Fleet" menu with Dashboard, SMTP, Email templates, Security, Gutenberg, AI agent and Settings pages, so the 2.1.0 tools can be used from wp-admin. A site admin can create an AI-agent key that reaches only this site. The relay token is now stored encrypted. The old Settings > Overlord WP Fleet address still works.
 
 = 2.1.0 =
 2.1.0: new free tools. SMTP and email templates, Gutenberg parse, validate, patterns and insert, a security audit, core file integrity check, one-call hardening and a login lockout, plus an AI-agent connect card in Settings. Nothing changes until the master calls the new routes; all new write routes need T2 (block insert needs T1).
@@ -115,6 +130,13 @@ Deleting the plugin removes only what it created: its own `ovp_*` options, its r
 A site that was paired by 2.0.6 and has remote raising switched on but no stored ceiling is no longer allowed to be raised back to T3 by the master on its own: its ceiling is now its current cap. To allow T3 again, re-pair the site or set the tier in wp-admin (Settings > Overlord WP Fleet).
 
 == Changelog ==
+
+= 2.2.0 =
+* New: top-level wp-admin menu "Overlord Fleet": Dashboard (status, tier cap, heartbeat, updates, security and SMTP summary, links to every page and to this site in the Fleet panel), SMTP (write-only password, test send), Email templates (edit, sandboxed preview, test send), Security (audit, core file integrity on demand, hardening switches, login limit), Gutenberg (patterns, markup validator), AI agent, Settings. The old Settings > Overlord WP Fleet URL redirects to Settings.
+* New: site agent keys. On the AI agent page an administrator creates an MCP API key that works only for this site, never above the site's tier cap, and only for the per-site tool allowlist on the master. The plugin generates the secret and sends only its SHA-256 over the signed channel; the token is shown once and never stored. Keys can be listed and revoked there; the master revokes them when the site is revoked or removed. Needs a Fleet master with the `/agent/v1/agent-token` route.
+* Changed: the relay token is stored encrypted (`relay_token_sealed`); a plain value from an older version is encrypted on first read. On a rollback to 2.1.x a proxy-mode site must enter the relay token again.
+* Changed: SMTP, template and security logic shared between the REST routes and the admin pages; REST behaviour is unchanged.
+* New: build flavor support for a wordpress.org edition (capped at T2, built by `npm run build:wporg`); this GitHub edition is unchanged.
 
 = 2.1.0 =
 * New: SMTP (`smtp_get`, `smtp_set`, `smtp_test`). Settings in `ovp_mail_smtp`; the password is encrypted in `ovp_mail_smtp_pass` and never returned, logged or echoed. `phpmailer_init` routes mail through the server only when SMTP is enabled with a host.

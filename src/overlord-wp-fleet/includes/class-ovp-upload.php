@@ -1391,6 +1391,9 @@ final class OVP_Upload {
 	 * @return array<string, mixed>|WP_Error
 	 */
 	private static function replace_self_in_place( array $un, string $root, string $type ): array|WP_Error {
+		if ( ! class_exists( 'Ovp_Self_Update' ) ) {
+			return new WP_Error( 'ovp_not_in_build', 'This build of the plugin cannot replace itself.', array( 'status' => 403 ) );
+		}
 		$target = $root . '/' . $un['slug'];
 		$swap   = null;
 		$state  = Ovp_Self_Update::guarded_replace(

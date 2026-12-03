@@ -92,6 +92,65 @@ final class Ovp_Auth {
 		array( '#^security/(harden|login-limit)$#', 2, 2 ),
 	);
 
+	/**
+	 * Every route a kept module registers that needs T3 ("METHOD path" exactly as passed to
+	 * Ovp_Module_Base::route()). A build whose max_cap() is below T3 (the wporg flavor) does not register
+	 * them at all (route_in_build); tier_gate() refuses them too. tests/wporg checks this list against the
+	 * route table of the full tree, so a new T3 route cannot be missed.
+	 */
+	public const T3_ROUTES = array(
+		'POST apply/wxr',
+		'POST apply/sql',
+		'POST db/exec',
+		'POST debug/fatals',
+		'POST fleet/legacy-retire',
+		'POST fleet/self-update',
+		'POST fleet/self-rollback',
+		'POST files',
+		'DELETE files',
+		'POST files/restore',
+		'POST files/upload/begin',
+		'POST files/upload/chunk',
+		'POST files/upload/finalize',
+		'POST plugins/upload/begin',
+		'POST plugins/upload/finalize',
+		'POST themes/upload/begin',
+		'POST themes/upload/finalize',
+		'POST plugins/install',
+		'POST plugins/activate',
+		'POST themes/install',
+		'POST themes/activate',
+		'POST upload/begin',
+		'POST upload/chunk',
+		'POST upload/finalize',
+		'POST auth/magic-login',
+		'POST backup/sql',
+		'POST backup/files',
+		'GET site/clone/plan',
+		'GET site/clone/sql',
+		'GET site/clone/files',
+	);
+
+	/**
+	 * False when this build must not register the route at all: its declared tier, or a listed T3 route,
+	 * is above Ovp_Tiers::max_cap(). Always true on the full build (max_cap T3).
+	 */
+	public static function route_in_build( string $method, string $path, ?int $declared ): bool {
+		$max = Ovp_Tiers::max_cap();
+		if ( $max >= Ovp_Tiers::T3 ) {
+			return true;
+		}
+		if ( null !== $declared && $declared > $max ) {
+			return false;
+		}
+		foreach ( explode( ',', strtoupper( $method ) ) as $m ) {
+			if ( in_array( trim( $m ) . ' ' . $path, self::T3_ROUTES, true ) ) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	/** Routes whose request body may reach the 5MB upload cap. */
 	private const UPLOAD_PATH_RE = '#/(upload|media/push)(/|$)#';
 
@@ -294,6 +353,21 @@ final class Ovp_Auth {
 		$is_revoke = '/' . OVP_FLEET_REST_NAMESPACE . '/revoke' === $path;
 		$required  = $is_revoke ? 0 : self::required_tier( $method, $path, $declared );
 		$eff       = Ovp_Tiers::effective( $res->tier );
+		if ( $required > Ovp_Tiers::max_cap() ) {
+			// Above what this build can ever reach (wporg flavor: T3). Fails closed even if a stray file
+			// registered the route; no cap, god window or remote raise can change it.
+			return new WP_Error(
+				'ovp_not_in_build',
+				'This operation needs ' . Ovp_Tiers::name( $required ) . ', which this build of the plugin (' . Ovp_Tiers::flavor() . ') does not support.',
+				array(
+					'status'    => 403,
+					'code'      => 'not_in_build',
+					'required'  => Ovp_Tiers::name( $required ),
+					'effective' => Ovp_Tiers::name( $eff ),
+					'flavor'    => Ovp_Tiers::flavor(),
+				)
+			);
+		}
 		if ( $required > $eff ) {
 			$unset = Ovp_Tiers::cap_unset();
 			$data  = array(

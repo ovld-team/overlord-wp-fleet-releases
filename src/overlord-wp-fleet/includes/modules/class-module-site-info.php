@@ -45,8 +45,9 @@ class Ovp_Module_Site_Info extends Ovp_Module_Base {
 		$flags = JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES;
 		$notes = array(
 			'Create a personal API token in the Fleet panel and replace YOUR_FLEET_API_TOKEN. This plugin never stores or shows it.',
+			'No Fleet panel access? A site administrator can create a key for this site only on the plugin\'s AI agent page in wp-admin and use it in place of YOUR_FLEET_API_TOKEN. Such a key works on this one site, for content, media, SEO, blocks, mail and security tools, never for fleet administration. It is shown once and not stored on this site.',
 			'Tools take a "site" argument: use the site id shown below (or the site name from the Fleet panel).',
-			'What an agent can do on this site is limited by the tier cap you set in Settings > Overlord WP Fleet.',
+			'What an agent can do on this site is limited by the tier cap you set in Overlord Fleet > Settings.',
 		);
 		if ( ! $known ) {
 			$notes[] = 'No master URL is saved on this site (proxy mode keeps only the relay). Replace <MASTER_URL> with the public address of your Fleet master.';

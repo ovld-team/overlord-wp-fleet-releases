@@ -42,7 +42,15 @@ class Ovp_Fatal {
 		return $dir;
 	}
 
+	/** The wporg build ships no drop-ins and never writes into wp-content or mu-plugins. */
+	public static function dropins_supported(): bool {
+		return 'wporg' !== Ovp_Tiers::flavor();
+	}
+
 	public static function ensure_installed(): void {
+		if ( ! self::dropins_supported() ) {
+			return;
+		}
 		$ver = (string) get_option( 'mcp_bridge_fatal_dropin', '' );
 		if ( OVP_FLEET_VERSION !== $ver ) {
 			self::install();
@@ -52,6 +60,13 @@ class Ovp_Fatal {
 	}
 
 	public static function install(): array {
+		if ( ! self::dropins_supported() ) {
+			return array(
+				'installed' => array( 'skipped' => 'not-in-build' ),
+				'store'     => 'wp-content/' . self::STORE_REL,
+				'showing'   => false,
+			);
+		}
 		// The legacy 1.x plugin owns the same drop-in files (same names, same marker). Overwriting them
 		// while it runs would flip-flop with its own installer; Ovp_Migration::retire installs ours.
 		if ( Ovp_Migration::legacy_active() ) {

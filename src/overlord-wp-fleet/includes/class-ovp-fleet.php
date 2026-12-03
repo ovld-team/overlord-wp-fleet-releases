@@ -227,8 +227,8 @@ final class Ovp_Fleet {
 			// true = bound but no cap stored (paired before the consent model): the effective tier is T1 until the admin sets it or re-pairs.
 			'cap_unset'      => Ovp_Keys::is_bound() && Ovp_Tiers::cap_unset(),
 			'god_until'      => $cap['god_until'] > time() ? $cap['god_until'] : 0,
-			'flavor'         => 1 === Ovp_Tiers::max_cap() ? 'connector' : 'full',
-			'capabilities'   => array( 'self-update' ),
+			'flavor'         => Ovp_Tiers::flavor(),
+			'capabilities'   => class_exists( 'Ovp_Self_Update' ) ? array( 'self-update' ) : array(),
 		);
 	}
 
@@ -307,10 +307,14 @@ final class Ovp_Fleet {
 	 * heartbeat and the plugin key rotation. The caller's `Ovp_Keys::sign_request` key is the
 	 * CURRENT plugin key.
 	 *
+	 * With $verify_errors a non-200 reply is verified too: when its signature holds, the body is
+	 * returned (ok false, code master_http_<n>, verified true) so the caller can trust its error
+	 * code. Without it (heartbeat, rotation) a non-200 reply is dropped unread, as before.
+	 *
 	 * @param array<string,mixed> $cfg
-	 * @return array{ok:bool,code:string,http?:int,body?:string,nonce?:string}
+	 * @return array{ok:bool,code:string,http?:int,body?:string,nonce?:string,verified?:bool}
 	 */
-	private static function post_signed( string $url, array $cfg, string $logical_path, string $body ): array {
+	private static function post_signed( string $url, array $cfg, string $logical_path, string $body, bool $verify_errors = false ): array {
 		$local = 'local' === Ovp_Keys::mode();
 		try {
 			$sig_headers = Ovp_Keys::sign_request( 'POST', $logical_path, '', $body, Ovp_Tiers::T0 );
@@ -349,6 +353,21 @@ final class Ovp_Fleet {
 		$http = (int) wp_remote_retrieve_response_code( $r );
 		$rb   = (string) wp_remote_retrieve_body( $r );
 		if ( 200 !== $http || strlen( $rb ) > self::MAX_RESPONSE ) {
+			if ( $verify_errors && $http >= 400 && $http < 600 && strlen( $rb ) <= self::MAX_RESPONSE ) {
+				$ve = Ovp_Proto::verify_response(
+					$http,
+					$rb,
+					self::flat_headers( $r ),
+					(string) $sig_headers['X-OVP-Nonce'],
+					Ovp_Keys::site_id(),
+					static fn( string $kid, string $site ): ?string => Ovp_Keys::lookup_master( $kid, $site ),
+					time(),
+					'm'
+				);
+				if ( $ve->ok ) {
+					return array( 'ok' => false, 'code' => 'master_http_' . $http, 'http' => $http, 'body' => $rb, 'verified' => true );
+				}
+			}
 			return array( 'ok' => false, 'code' => 'master_http_' . $http, 'http' => $http );
 		}
 		// The response must be signed by a pinned master key and bound to our request nonce.
@@ -366,6 +385,59 @@ final class Ovp_Fleet {
 			return array( 'ok' => false, 'code' => 'unverified_' . $v->reason, 'http' => $http );
 		}
 		return array( 'ok' => true, 'code' => 'ok', 'http' => $http, 'body' => $rb, 'nonce' => (string) $sig_headers['X-OVP-Nonce'] );
+	}
+
+	/**
+	 * One signed JSON call to a master /agent/v1/<route> (or through the relay in proxy mode), with
+	 * the same OVP1 envelope and response verification as the heartbeat. Used by Ovp_Agent_Keys.
+	 * The caller must already have checked who is asking (wp-admin, manage_options, no remote call).
+	 *
+	 * Result: ok true with `data` = the decoded, signature-verified 200 body; or ok false with
+	 * `code` (not_bound, not_configured, bad_path, payload_invalid, sign_failed, blocked_url,
+	 * network_error, master_http_<n>, unverified_<reason>, bad_response). For a non-200 reply whose
+	 * signature verifies, `verified` is true and `data` is its decoded body; an unsigned error reply
+	 * (an older master's 404, a relay error) has no `data`.
+	 *
+	 * @param array<string,mixed> $payload
+	 * @return array{ok:bool,code:string,http?:int,data?:array<mixed>,verified?:bool}
+	 */
+	public static function call_master( string $logical_path, array $payload ): array {
+		if ( 1 !== preg_match( '#^/agent/v1/[a-z][a-z-]{0,40}$#D', $logical_path ) ) {
+			return array( 'ok' => false, 'code' => 'bad_path' );
+		}
+		if ( ! Ovp_Keys::is_bound() ) {
+			return array( 'ok' => false, 'code' => 'not_bound' );
+		}
+		$cfg  = Ovp_Enroll::config();
+		$base = Ovp_Enroll::base_url( $cfg );
+		$url  = '' === $base ? '' : $base . $logical_path;
+		if ( '' === $url || ! Ovp_Pair::valid_pair_url( $url, Ovp_Keys::mode() ) ) {
+			return array( 'ok' => false, 'code' => 'not_configured' );
+		}
+		$body = wp_json_encode( $payload, JSON_UNESCAPED_SLASHES );
+		if ( ! is_string( $body ) || strlen( $body ) > Ovp_Proto::MAX_BODY_JSON ) {
+			return array( 'ok' => false, 'code' => 'payload_invalid' );
+		}
+		$t = self::post_signed( $url, $cfg, $logical_path, $body, true );
+		if ( ! $t['ok'] ) {
+			$out = array( 'ok' => false, 'code' => $t['code'] );
+			if ( isset( $t['http'] ) ) {
+				$out['http'] = $t['http'];
+			}
+			if ( ! empty( $t['verified'] ) && isset( $t['body'] ) ) {
+				$j               = json_decode( $t['body'], true, 8 );
+				$out['verified'] = true;
+				if ( is_array( $j ) ) {
+					$out['data'] = $j;
+				}
+			}
+			return $out;
+		}
+		$j = json_decode( (string) ( $t['body'] ?? '' ), true, 8 );
+		if ( ! is_array( $j ) ) {
+			return array( 'ok' => false, 'code' => 'bad_response', 'http' => $t['http'] ?? 200 );
+		}
+		return array( 'ok' => true, 'code' => 'ok', 'http' => $t['http'] ?? 200, 'data' => $j, 'verified' => true );
 	}
 
 	/**

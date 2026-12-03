@@ -1,0 +1,25 @@
+/* Overlord WP Fleet wp-admin pages. Loaded only on this plugin's screens. GPL-2.0-or-later. */
+.ovp-admin .ovp-tabs { margin-bottom: 8px; }
+.ovp-card { background: #fff; border: 1px solid #c3c4c7; box-shadow: 0 1px 1px rgba(0, 0, 0, .04); padding: 12px 16px; margin: 16px 0; max-width: 860px; box-sizing: border-box; }
+.ovp-card h2 { margin-top: 0; }
+.ovp-card.ovp-wide { max-width: 1100px; }
+.ovp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; max-width: 1400px; }
+.ovp-grid .ovp-card { margin: 0; max-width: none; }
+.ovp-god { border-left: 4px solid #b32d2e; background: #fcf0f1; padding: 10px 14px; margin: 10px 0; }
+.ovp-kv { border-collapse: collapse; }
+.ovp-kv th, .ovp-kv td { padding: 4px 12px 4px 0; vertical-align: top; text-align: left; }
+.ovp-kv th { font-weight: 600; white-space: nowrap; }
+.ovp-mono { font-family: Consolas, Monaco, monospace; word-break: break-all; }
+.ovp-actions { margin: 12px 0 4px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ovp-actions .dashicons-external { font-size: 14px; width: 14px; height: 14px; vertical-align: text-bottom; }
+.ovp-list { margin: 6px 0 6px 0; }
+.ovp-list li { margin: 4px 0; }
+.ovp-inline { display: inline; }
+.ovp-badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; line-height: 18px; font-weight: 600; background: #f0f0f1; color: #50575e; }
+.ovp-badge-ok { background: #edfaef; color: #00691b; }
+.ovp-badge-warn { background: #fcf9e8; color: #8a6100; }
+.ovp-badge-fail { background: #fcf0f1; color: #b32d2e; }
+.ovp-snippet { white-space: pre-wrap; background: #f6f7f7; border: 1px solid #dcdcde; padding: 8px; margin: 4px 0; }
+.ovp-token-card { border-left: 4px solid #2271b1; }
+.ovp-preview { width: 100%; min-height: 360px; border: 1px solid #dcdcde; background: #fff; }
+tr.ovp-selected td { background: #f0f6fc; }

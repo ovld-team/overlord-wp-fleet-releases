@@ -12,6 +12,10 @@
  * calling the same route again; deleting the plugin removes the options (uninstall.php, ovp_*).
  * The client IP is REMOTE_ADDR only; X-Forwarded-For is never trusted.
  *
+ * The checks and setters are public static methods (audit_report, integrity_report, apply_hardening,
+ * apply_login_limit) shared by the signed REST routes and the wp-admin security page
+ * (includes/admin/class-ovp-admin-security.php). The REST handlers only add confirm=true and the wrapping.
+ *
  * @package Overlord_WP_Fleet
  * @license GPL-2.0-or-later
  */
@@ -190,7 +194,7 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 	/**
 	 * @param list<array<string,string>> $checks
 	 */
-	private function add( array &$checks, string $id, string $status, string $message ): void {
+	private static function add( array &$checks, string $id, string $status, string $message ): void {
 		$checks[] = array( 'id' => $id, 'status' => $status, 'message' => $message );
 	}
 
@@ -202,8 +206,22 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 		return false === $p ? null : $p & 0777;
 	}
 
+	/** Static twin of Ovp_Module_Base::error(): the same WP_Error shape the REST handlers return. */
+	private static function fail( string $code, string $message, int $status = 400 ): WP_Error {
+		return new WP_Error( $code, $message, array( 'status' => $status ) );
+	}
+
 	/** Read-only. Every finding is a boolean, a count or a version; no salt value, user name or path outside ABSPATH is returned. */
 	public function audit(): WP_REST_Response {
+		return $this->success( self::audit_report() );
+	}
+
+	/**
+	 * The audit itself (shared by the audit route and the wp-admin dashboard and security page). No network.
+	 *
+	 * @return array{summary:array{ok:int,warn:int,fail:int},checks:list<array{id:string,status:string,message:string}>,outdated_plugins:list<array{plugin:string,new_version:string}>,hardening:array<string,bool>,login_limit:array{enabled:bool,max_attempts:int,lockout_minutes:int}}
+	 */
+	public static function audit_report(): array {
 		global $wp_version;
 		$c = array();
 
@@ -217,37 +235,37 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 			}
 		}
 		'' === $new
-			? $this->add( $c, 'wp_version', 'ok', 'WordPress ' . $wp_version . ' has no pending core update.' )
-			: $this->add( $c, 'wp_version', 'warn', 'WordPress ' . $wp_version . ' is installed; ' . $new . ' is available.' );
+			? self::add( $c, 'wp_version', 'ok', 'WordPress ' . $wp_version . ' has no pending core update.' )
+			: self::add( $c, 'wp_version', 'warn', 'WordPress ' . $wp_version . ' is installed; ' . $new . ' is available.' );
 
 		version_compare( PHP_VERSION, '8.1', '>=' )
-			? $this->add( $c, 'php_version', 'ok', 'PHP ' . PHP_VERSION . ' is still supported.' )
-			: $this->add( $c, 'php_version', 'fail', 'PHP ' . PHP_VERSION . ' no longer receives security fixes.' );
+			? self::add( $c, 'php_version', 'ok', 'PHP ' . PHP_VERSION . ' is still supported.' )
+			: self::add( $c, 'php_version', 'fail', 'PHP ' . PHP_VERSION . ' no longer receives security fixes.' );
 
 		$dbg  = defined( 'WP_DEBUG' ) && constant( 'WP_DEBUG' );
 		$disp = $dbg && ( ! defined( 'WP_DEBUG_DISPLAY' ) || constant( 'WP_DEBUG_DISPLAY' ) );
 		$dlog = $dbg && defined( 'WP_DEBUG_LOG' ) && true === constant( 'WP_DEBUG_LOG' );
 		! $dbg
-			? $this->add( $c, 'debug', 'ok', 'WP_DEBUG is off.' )
-			: $this->add( $c, 'debug', $disp ? 'fail' : 'warn', 'WP_DEBUG is on' . ( $disp ? ' and errors are shown to visitors' : '' ) . ( $dlog ? '; wp-content/debug.log is written and may be publicly readable' : '' ) . '.' );
+			? self::add( $c, 'debug', 'ok', 'WP_DEBUG is off.' )
+			: self::add( $c, 'debug', $disp ? 'fail' : 'warn', 'WP_DEBUG is on' . ( $disp ? ' and errors are shown to visitors' : '' ) . ( $dlog ? '; wp-content/debug.log is written and may be publicly readable' : '' ) . '.' );
 		defined( 'SCRIPT_DEBUG' ) && constant( 'SCRIPT_DEBUG' )
-			? $this->add( $c, 'script_debug', 'warn', 'SCRIPT_DEBUG is on.' )
-			: $this->add( $c, 'script_debug', 'ok', 'SCRIPT_DEBUG is off.' );
+			? self::add( $c, 'script_debug', 'warn', 'SCRIPT_DEBUG is on.' )
+			: self::add( $c, 'script_debug', 'ok', 'SCRIPT_DEBUG is off.' );
 
 		$h        = self::hardening();
 		$edit_off = ( defined( 'DISALLOW_FILE_EDIT' ) && constant( 'DISALLOW_FILE_EDIT' ) ) || $h['file_editor'];
 		$edit_off
-			? $this->add( $c, 'file_editor', 'ok', 'The theme and plugin file editor is disabled.' )
-			: $this->add( $c, 'file_editor', 'warn', 'The theme and plugin file editor is enabled (security_harden can disable it).' );
+			? self::add( $c, 'file_editor', 'ok', 'The theme and plugin file editor is disabled.' )
+			: self::add( $c, 'file_editor', 'warn', 'The theme and plugin file editor is enabled (security_harden can disable it).' );
 
 		$xml = function_exists( 'apply_filters' ) ? (bool) apply_filters( 'xmlrpc_enabled', true ) : true;
 		$xml
-			? $this->add( $c, 'xmlrpc', 'warn', 'XML-RPC is enabled (security_harden can disable it).' )
-			: $this->add( $c, 'xmlrpc', 'ok', 'XML-RPC is disabled.' );
+			? self::add( $c, 'xmlrpc', 'warn', 'XML-RPC is enabled (security_harden can disable it).' )
+			: self::add( $c, 'xmlrpc', 'ok', 'XML-RPC is disabled.' );
 
 		false !== get_user_by( 'login', 'admin' )
-			? $this->add( $c, 'admin_user', 'warn', 'A user named "admin" exists; it is the first name attackers try.' )
-			: $this->add( $c, 'admin_user', 'ok', 'No user is named "admin".' );
+			? self::add( $c, 'admin_user', 'warn', 'A user named "admin" exists; it is the first name attackers try.' )
+			: self::add( $c, 'admin_user', 'ok', 'No user is named "admin".' );
 
 		$weak = 0;
 		foreach ( self::SALT_CONSTANTS as $s ) {
@@ -257,8 +275,8 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 			}
 		}
 		0 === $weak
-			? $this->add( $c, 'salts', 'ok', 'All 8 authentication keys and salts are set and not the default.' )
-			: $this->add( $c, 'salts', 'fail', $weak . ' of 8 authentication keys or salts are missing, short or the default text.' );
+			? self::add( $c, 'salts', 'ok', 'All 8 authentication keys and salts are set and not the default.' )
+			: self::add( $c, 'salts', 'fail', $weak . ' of 8 authentication keys or salts are missing, short or the default text.' );
 
 		$perm_bad  = array(); // World-writable: fail.
 		$perm_warn = array(); // Group-writable or world-readable (0644 is the WordPress default): advice only.
@@ -281,16 +299,16 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 			$perm_bad[] = '.htaccess is ' . decoct( $ph ) . ' (world writable)';
 		}
 		if ( array() !== $perm_bad ) {
-			$this->add( $c, 'file_permissions', 'fail', implode( '; ', array_slice( array_merge( $perm_bad, $perm_warn ), 0, 4 ) ) . '.' );
+			self::add( $c, 'file_permissions', 'fail', implode( '; ', array_slice( array_merge( $perm_bad, $perm_warn ), 0, 4 ) ) . '.' );
 		} elseif ( array() !== $perm_warn ) {
-			$this->add( $c, 'file_permissions', 'warn', implode( '; ', array_slice( $perm_warn, 0, 4 ) ) . '.' );
+			self::add( $c, 'file_permissions', 'warn', implode( '; ', array_slice( $perm_warn, 0, 4 ) ) . '.' );
 		} else {
-			$this->add( $c, 'file_permissions', 'ok', 'wp-config.php, wp-content and .htaccess have sane permissions.' );
+			self::add( $c, 'file_permissions', 'ok', 'wp-config.php, wp-content and .htaccess have sane permissions.' );
 		}
 
 		str_starts_with( home_url(), 'https://' )
-			? $this->add( $c, 'https', 'ok', 'The site address uses https.' )
-			: $this->add( $c, 'https', 'warn', 'The site address does not use https.' );
+			? self::add( $c, 'https', 'ok', 'The site address uses https.' )
+			: self::add( $c, 'https', 'warn', 'The site address does not use https.' );
 
 		$out_pl = array();
 		$ut     = get_site_transient( 'update_plugins' );
@@ -300,26 +318,24 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 			}
 		}
 		array() === $out_pl
-			? $this->add( $c, 'plugins', 'ok', 'No plugin update is pending.' )
-			: $this->add( $c, 'plugins', 'warn', count( $out_pl ) . ' plugin(s) have an update available.' );
+			? self::add( $c, 'plugins', 'ok', 'No plugin update is pending.' )
+			: self::add( $c, 'plugins', 'warn', count( $out_pl ) . ' plugin(s) have an update available.' );
 
 		$ll = self::login_limit();
 		$ll['enabled']
-			? $this->add( $c, 'login_limit', 'ok', 'Failed logins lock a client out after ' . $ll['max_attempts'] . ' attempts for ' . $ll['lockout_minutes'] . ' minutes.' )
-			: $this->add( $c, 'login_limit', 'warn', 'Failed-login lockout is off (login_limit_set can turn it on).' );
+			? self::add( $c, 'login_limit', 'ok', 'Failed logins lock a client out after ' . $ll['max_attempts'] . ' attempts for ' . $ll['lockout_minutes'] . ' minutes.' )
+			: self::add( $c, 'login_limit', 'warn', 'Failed-login lockout is off (login_limit_set can turn it on).' );
 
 		$n = array( 'ok' => 0, 'warn' => 0, 'fail' => 0 );
 		foreach ( $c as $row ) {
 			++$n[ $row['status'] ];
 		}
-		return $this->success(
-			array(
-				'summary'          => $n,
-				'checks'           => $c,
-				'outdated_plugins' => array_slice( $out_pl, 0, 50 ),
-				'hardening'        => $h,
-				'login_limit'      => $ll,
-			)
+		return array(
+			'summary'          => $n,
+			'checks'           => $c,
+			'outdated_plugins' => array_slice( $out_pl, 0, 50 ),
+			'hardening'        => $h,
+			'login_limit'      => $ll,
 		);
 	}
 
@@ -328,16 +344,27 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 	 * (lists cut at 100). wp-content is skipped on purpose. Needs outbound HTTPS to api.wordpress.org.
 	 */
 	public function integrity(): WP_REST_Response|WP_Error {
+		$r = self::integrity_report();
+		return $r instanceof WP_Error ? $r : $this->success( $r );
+	}
+
+	/**
+	 * The integrity check itself (shared by the integrity route and the wp-admin security page, where it
+	 * only runs from a button). Calls api.wordpress.org.
+	 *
+	 * @return array<string,mixed>|WP_Error
+	 */
+	public static function integrity_report(): array|WP_Error {
 		global $wp_version;
 		$locale = function_exists( 'get_locale' ) ? (string) get_locale() : 'en_US';
 		$locale = 1 === preg_match( '/^[A-Za-z_]{2,12}$/', $locale ) ? $locale : 'en_US';
 		$url    = self::CHECKSUM_URL . '?version=' . rawurlencode( (string) $wp_version ) . '&locale=' . rawurlencode( $locale );
 		$res    = wp_remote_get( $url, array( 'timeout' => 20, 'redirection' => 0 ) );
 		if ( is_wp_error( $res ) ) {
-			return $this->error( 'ovp_integrity_unavailable', Ovp_Errors::scrub( $res->get_error_message() ), 502 );
+			return self::fail( 'ovp_integrity_unavailable', Ovp_Errors::scrub( $res->get_error_message() ), 502 );
 		}
 		if ( 200 !== wp_remote_retrieve_response_code( $res ) ) {
-			return $this->error( 'ovp_integrity_unavailable', 'api.wordpress.org answered HTTP ' . wp_remote_retrieve_response_code( $res ) . ' (an unreleased or custom WordPress version has no checksums).', 502 );
+			return self::fail( 'ovp_integrity_unavailable', 'api.wordpress.org answered HTTP ' . wp_remote_retrieve_response_code( $res ) . ' (an unreleased or custom WordPress version has no checksums).', 502 );
 		}
 		$json = json_decode( wp_remote_retrieve_body( $res ), true, 8 );
 		$sums = is_array( $json ) && is_array( $json['checksums'] ?? null ) ? $json['checksums'] : null;
@@ -345,7 +372,7 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 			$sums = $sums[ $wp_version ];
 		}
 		if ( ! is_array( $sums ) || array() === $sums ) {
-			return $this->error( 'ovp_integrity_unavailable', 'No checksums for WordPress ' . $wp_version . '.', 502 );
+			return self::fail( 'ovp_integrity_unavailable', 'No checksums for WordPress ' . $wp_version . '.', 502 );
 		}
 
 		$base     = rtrim( str_replace( '\\', '/', ABSPATH ), '/' ) . '/';
@@ -394,20 +421,52 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 			}
 		}
 
-		return $this->success(
-			array(
-				'wp_version'       => (string) $wp_version,
-				'locale'           => $locale,
-				'checked'          => $checked,
-				'clean'            => array() === $modified && array() === $missing && array() === $unexpected,
-				'modified'         => array_slice( $modified, 0, self::LIST_CAP ),
-				'missing'          => array_slice( $missing, 0, self::LIST_CAP ),
-				'unexpected'       => array_slice( $unexpected, 0, self::LIST_CAP ),
-				'modified_count'   => count( $modified ),
-				'missing_count'    => count( $missing ),
-				'unexpected_count' => count( $unexpected ),
-				'scan_truncated'   => $scanned > self::SCAN_CAP,
-			)
+		return array(
+			'wp_version'       => (string) $wp_version,
+			'locale'           => $locale,
+			'checked'          => $checked,
+			'clean'            => array() === $modified && array() === $missing && array() === $unexpected,
+			'modified'         => array_slice( $modified, 0, self::LIST_CAP ),
+			'missing'          => array_slice( $missing, 0, self::LIST_CAP ),
+			'unexpected'       => array_slice( $unexpected, 0, self::LIST_CAP ),
+			'modified_count'   => count( $modified ),
+			'missing_count'    => count( $missing ),
+			'unexpected_count' => count( $unexpected ),
+			'scan_truncated'   => $scanned > self::SCAN_CAP,
+		);
+	}
+
+	/**
+	 * Switch protections on or off (shared by the harden route and the wp-admin security page). Keys:
+	 * xmlrpc, file_editor, author_enum, headers; each a real bool (true = protect, false = back to
+	 * default; omitted = unchanged). At least one key is required. Nothing is stored on an error.
+	 *
+	 * @param array<string,mixed> $body
+	 * @return array{hardening:array<string,bool>,changed:list<string>,applies_from:string,file_edit_constant:bool}|WP_Error
+	 */
+	public static function apply_hardening( array $body ): array|WP_Error {
+		$cur     = self::hardening();
+		$changed = array();
+		foreach ( self::HARDEN_KEYS as $k ) {
+			if ( array_key_exists( $k, $body ) ) {
+				if ( ! is_bool( $body[ $k ] ) ) {
+					return self::fail( 'mcp_bridge_invalid_payload', $k . ' must be true or false.', 400 );
+				}
+				if ( $cur[ $k ] !== $body[ $k ] ) {
+					$changed[]  = $k;
+					$cur[ $k ] = $body[ $k ];
+				}
+			}
+		}
+		if ( array() === array_intersect( self::HARDEN_KEYS, array_keys( $body ) ) ) {
+			return self::fail( 'mcp_bridge_invalid_payload', 'Provide at least one of: ' . implode( ', ', self::HARDEN_KEYS ) . '.', 400 );
+		}
+		update_option( self::HARDEN_OPTION, $cur, false );
+		return array(
+			'hardening'          => $cur,
+			'changed'            => $changed,
+			'applies_from'       => 'the next request',
+			'file_edit_constant' => defined( 'DISALLOW_FILE_EDIT' ) && constant( 'DISALLOW_FILE_EDIT' ),
 		);
 	}
 
@@ -417,55 +476,44 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 		if ( empty( $body['confirm'] ) ) {
 			return $this->error( 'mcp_bridge_confirm_required', 'security_harden needs confirm=true.', 403 );
 		}
-		$cur     = self::hardening();
-		$changed = array();
-		foreach ( self::HARDEN_KEYS as $k ) {
-			if ( array_key_exists( $k, $body ) ) {
-				if ( ! is_bool( $body[ $k ] ) ) {
-					return $this->error( 'mcp_bridge_invalid_payload', $k . ' must be true or false.', 400 );
-				}
-				if ( $cur[ $k ] !== $body[ $k ] ) {
-					$changed[]  = $k;
-					$cur[ $k ] = $body[ $k ];
-				}
-			}
-		}
-		if ( array() === array_intersect( self::HARDEN_KEYS, array_keys( $body ) ) ) {
-			return $this->error( 'mcp_bridge_invalid_payload', 'Provide at least one of: ' . implode( ', ', self::HARDEN_KEYS ) . '.', 400 );
-		}
-		update_option( self::HARDEN_OPTION, $cur, false );
-		return $this->success(
-			array(
-				'hardening'          => $cur,
-				'changed'            => $changed,
-				'applies_from'       => 'the next request',
-				'file_edit_constant' => defined( 'DISALLOW_FILE_EDIT' ) && constant( 'DISALLOW_FILE_EDIT' ),
-			)
-		);
+		$r = self::apply_hardening( $body );
+		return $r instanceof WP_Error ? $r : $this->success( $r );
 	}
 
-	/** Body: enabled (bool), max_attempts (3-20), lockout_minutes (1-1440). Omitted keys keep their value. */
-	public function login_limit_set( WP_REST_Request $request ): WP_REST_Response|WP_Error {
-		$body = (array) $request->get_json_params();
-		$cur  = self::login_limit();
+	/**
+	 * Failed-login lockout settings (shared by the login-limit route and the wp-admin security page).
+	 * Keys: enabled (bool), max_attempts (int 3-20), lockout_minutes (int 1-1440); omitted keys keep
+	 * their value, at least one is required. Nothing is stored on an error.
+	 *
+	 * @param array<string,mixed> $body
+	 * @return array<string,mixed>|WP_Error
+	 */
+	public static function apply_login_limit( array $body ): array|WP_Error {
+		$cur = self::login_limit();
 		if ( array_key_exists( 'enabled', $body ) ) {
 			if ( ! is_bool( $body['enabled'] ) ) {
-				return $this->error( 'mcp_bridge_invalid_payload', 'enabled must be true or false.', 400 );
+				return self::fail( 'mcp_bridge_invalid_payload', 'enabled must be true or false.', 400 );
 			}
 			$cur['enabled'] = $body['enabled'];
 		}
 		foreach ( array( 'max_attempts' => array( 3, 20 ), 'lockout_minutes' => array( 1, 1440 ) ) as $k => $range ) {
 			if ( array_key_exists( $k, $body ) ) {
 				if ( ! is_int( $body[ $k ] ) || $body[ $k ] < $range[0] || $body[ $k ] > $range[1] ) {
-					return $this->error( 'mcp_bridge_invalid_payload', $k . ' must be an integer ' . $range[0] . '-' . $range[1] . '.', 400 );
+					return self::fail( 'mcp_bridge_invalid_payload', $k . ' must be an integer ' . $range[0] . '-' . $range[1] . '.', 400 );
 				}
 				$cur[ $k ] = $body[ $k ];
 			}
 		}
 		if ( ! array_key_exists( 'enabled', $body ) && ! array_key_exists( 'max_attempts', $body ) && ! array_key_exists( 'lockout_minutes', $body ) ) {
-			return $this->error( 'mcp_bridge_invalid_payload', 'Provide enabled, max_attempts or lockout_minutes.', 400 );
+			return self::fail( 'mcp_bridge_invalid_payload', 'Provide enabled, max_attempts or lockout_minutes.', 400 );
 		}
 		update_option( self::LIMIT_OPTION, $cur, false );
-		return $this->success( $cur + array( 'applies_from' => 'the next request' ) );
+		return $cur + array( 'applies_from' => 'the next request' );
+	}
+
+	/** Body: enabled (bool), max_attempts (3-20), lockout_minutes (1-1440). Omitted keys keep their value. */
+	public function login_limit_set( WP_REST_Request $request ): WP_REST_Response|WP_Error {
+		$r = self::apply_login_limit( (array) $request->get_json_params() );
+		return $r instanceof WP_Error ? $r : $this->success( $r );
 	}
 }

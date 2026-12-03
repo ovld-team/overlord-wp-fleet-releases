@@ -25,16 +25,38 @@ final class Ovp_Enroll {
 	public const PAIR_PATH      = '/agent/v1/pair';
 	public const HEARTBEAT_PATH = '/agent/v1/heartbeat';
 
-	/** @return array{mode:string,master_url:string,relay_url:string,relay_token:string} */
+	/** Purpose label of the sealed relay token (Ovp_Keys::seal_secret). */
+	private const RELAY_LABEL = 'ovp-relay-token-v1';
+
+	/**
+	 * The stored connection, relay token in plain for the caller. The token is stored sealed under
+	 * `relay_token_sealed`; a plain `relay_token` (written before 2.2.0) is sealed on the first read and the
+	 * plain value is removed. When no strong secret exists the plain value is left as it is (and still used).
+	 *
+	 * @return array{mode:string,master_url:string,relay_url:string,relay_token:string}
+	 */
 	public static function config(): array {
 		$v = get_option( self::OPTION, array() );
 		$v = is_array( $v ) ? $v : array();
 		$m = (string) ( $v['mode'] ?? 'remote' );
+		$plain = is_string( $v['relay_token'] ?? null ) ? $v['relay_token'] : '';
+		if ( '' !== $plain ) {
+			$sealed = Ovp_Keys::seal_secret( $plain, self::RELAY_LABEL );
+			if ( null !== $sealed ) {
+				$v['relay_token_sealed'] = $sealed;
+				unset( $v['relay_token'] );
+				update_option( self::OPTION, $v, false );
+			}
+			$token = $plain;
+		} else {
+			$sealed = is_string( $v['relay_token_sealed'] ?? null ) ? $v['relay_token_sealed'] : '';
+			$token  = '' === $sealed ? '' : Ovp_Keys::unseal_secret( $sealed, self::RELAY_LABEL );
+		}
 		return array(
 			'mode'        => in_array( $m, Ovp_Keys::MODES, true ) ? $m : 'remote',
 			'master_url'  => (string) ( $v['master_url'] ?? '' ),
 			'relay_url'   => (string) ( $v['relay_url'] ?? '' ),
-			'relay_token' => (string) ( $v['relay_token'] ?? '' ),
+			'relay_token' => $token,
 		);
 	}
 
@@ -68,17 +90,29 @@ final class Ovp_Enroll {
 		if ( strlen( $relay_token ) > 256 || 1 === preg_match( '/[^\x21-\x7e]/', $relay_token ) ) {
 			return new WP_Error( 'ovp_bad_relay_token', 'The relay token has invalid characters.' );
 		}
-		$old = self::config();
-		update_option(
-			self::OPTION,
-			array(
-				'mode'        => $mode,
-				'master_url'  => $master_url,
-				'relay_url'   => $relay_url,
-				'relay_token' => '' !== $relay_token ? $relay_token : $old['relay_token'],
-			),
-			false
+		$entry = array(
+			'mode'       => $mode,
+			'master_url' => $master_url,
+			'relay_url'  => $relay_url,
 		);
+		if ( '' !== $relay_token ) {
+			$sealed = Ovp_Keys::seal_secret( $relay_token, self::RELAY_LABEL );
+			if ( null === $sealed ) {
+				return new WP_Error( 'ovp_relay_token_unsealed', 'The relay token cannot be stored encrypted: wp-config.php salts are missing or default, or PHP sodium is unavailable.' );
+			}
+			$entry['relay_token_sealed'] = $sealed;
+		} else {
+			// Keep the stored token as it is stored (config() seals a plain one first when it can).
+			self::config();
+			$old = get_option( self::OPTION, array() );
+			$old = is_array( $old ) ? $old : array();
+			foreach ( array( 'relay_token_sealed', 'relay_token' ) as $k ) {
+				if ( is_string( $old[ $k ] ?? null ) && '' !== $old[ $k ] ) {
+					$entry[ $k ] = $old[ $k ];
+				}
+			}
+		}
+		update_option( self::OPTION, $entry, false );
 		return true;
 	}
 

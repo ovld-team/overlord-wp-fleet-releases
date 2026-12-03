@@ -624,8 +624,8 @@ final class Ovp_Updater {
 			return $html;
 		}
 		$line = $mine
-			? 'Effective: on (this plugin updates itself automatically; change it in Settings > Overlord WP Fleet).'
-			: 'Effective: off (turned off by an admin). Turn it on in Settings > Overlord WP Fleet.';
+			? 'Effective: on (this plugin updates itself automatically; change it in Overlord Fleet > Settings).'
+			: 'Effective: off (turned off by an admin). Turn it on in Overlord Fleet > Settings.';
 		return $html . '<br><span class="description">' . esc_html( $line ) . '</span>';
 	}
 }

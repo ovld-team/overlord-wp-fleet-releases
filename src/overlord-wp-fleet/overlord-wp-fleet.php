@@ -3,7 +3,7 @@
  * Plugin Name:       Overlord WP Fleet
  * Plugin URI:        https://overlord.team
  * Description:       Signed, tiered remote management for WordPress: content, media, SEO, plugins, themes, users, options, database, files and backups, plus SMTP and email templates, Gutenberg block tools, a free security audit and hardening, and AI-agent (MCP) connect help. Every request is Ed25519-signed, replay-protected and limited by a tier cap you control.
- * Version:           2.1.0
+ * Version:           2.2.0
  * Update URI:        https://github.com/ovld-team/overlord-wp-fleet-releases
  * Requires at least: 6.0
  * Requires PHP:      8.3
@@ -57,7 +57,7 @@ unset( $ovp_php_id );
  * (autopair, legacy deactivation and credential wipe) is Ovp_Migration.
  */
 
-define( 'OVP_FLEET_VERSION', '2.1.0' );
+define( 'OVP_FLEET_VERSION', '2.2.0' );
 define( 'OVP_FLEET_FILE', __FILE__ );
 
 /*
@@ -91,6 +91,7 @@ require_once OVP_FLEET_DIR . 'includes/class-ovp-auth.php';
 require_once OVP_FLEET_DIR . 'includes/class-ovp-enroll.php';
 require_once OVP_FLEET_DIR . 'includes/class-ovp-site-icon.php';
 require_once OVP_FLEET_DIR . 'includes/class-ovp-fleet.php';
+require_once OVP_FLEET_DIR . 'includes/class-ovp-agent-keys.php';
 require_once OVP_FLEET_DIR . 'includes/class-ovp-errors.php';
 require_once OVP_FLEET_DIR . 'includes/class-ovp-chunk.php';
 require_once OVP_FLEET_DIR . 'includes/class-ovp-migrate-util.php';
@@ -99,6 +100,12 @@ require_once OVP_FLEET_DIR . 'includes/class-ovp-release.php';
 require_once OVP_FLEET_DIR . 'includes/class-ovp-self-update.php';
 require_once OVP_FLEET_DIR . 'includes/class-ovp-updater.php';
 require_once OVP_FLEET_DIR . 'includes/class-ovp-settings-page.php';
+require_once OVP_FLEET_DIR . 'includes/admin/class-ovp-admin.php';
+require_once OVP_FLEET_DIR . 'includes/admin/class-ovp-admin-dashboard.php';
+require_once OVP_FLEET_DIR . 'includes/admin/class-ovp-admin-mail.php';
+require_once OVP_FLEET_DIR . 'includes/admin/class-ovp-admin-security.php';
+require_once OVP_FLEET_DIR . 'includes/admin/class-ovp-admin-blocks.php';
+require_once OVP_FLEET_DIR . 'includes/admin/class-ovp-admin-agent.php';
 require_once OVP_FLEET_DIR . 'includes/modules/class-module-base.php';
 require_once OVP_FLEET_DIR . 'includes/modules/class-module-site-info.php';
 require_once OVP_FLEET_DIR . 'includes/modules/class-module-content.php';

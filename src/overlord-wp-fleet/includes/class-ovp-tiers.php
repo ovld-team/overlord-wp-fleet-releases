@@ -82,9 +82,35 @@ final class Ovp_Tiers {
 		return Ovp_Auth::effective_tier_name( $request );
 	}
 
-	/** The connector (wordpress.org) flavor never exceeds T1. */
+	/**
+	 * Build flavor stamped by scripts/build-wporg-zip.mjs (this exact line is replaced with 'wporg' in the
+	 * wordpress.org zip). Empty in the source tree and the GitHub release. A class constant, not a define,
+	 * so nothing in wp-config.php can lift a stripped build back to the full flavor.
+	 */
+	public const BUILD_FLAVOR = '';
+
+	/** Flavor => highest tier the build may ever reach. Anything else is the full build. */
+	public const FLAVOR_MAX = array(
+		'full'      => self::T3,
+		'connector' => self::T1,
+		'wporg'     => self::T2,
+	);
+
+	/**
+	 * Flavor of this build: the stamped BUILD_FLAVOR when set, otherwise the OVP_FLAVOR constant, otherwise (and
+	 * for any unknown value) 'full'.
+	 *   full       GitHub release, up to T3
+	 *   connector  never above T1
+	 *   wporg      wordpress.org build: never above T2, no self-updater, no drop-ins, no T3 route registered
+	 */
+	public static function flavor(): string {
+		$f = '' !== self::BUILD_FLAVOR ? self::BUILD_FLAVOR : ( defined( 'OVP_FLAVOR' ) ? (string) constant( 'OVP_FLAVOR' ) : 'full' );
+		return isset( self::FLAVOR_MAX[ $f ] ) ? $f : 'full';
+	}
+
+	/** The connector flavor never exceeds T1, the wporg flavor never exceeds T2. */
 	public static function max_cap(): int {
-		return defined( 'OVP_FLAVOR' ) && 'connector' === constant( 'OVP_FLAVOR' ) ? self::T1 : self::T3;
+		return self::FLAVOR_MAX[ self::flavor() ];
 	}
 
 	/* ---------- cap state ---------- */
@@ -118,7 +144,7 @@ final class Ovp_Tiers {
 	}
 
 	/** Why the effective tier is T1 on a site with no stored cap. Used by the refusal message and the settings page. */
-	public const CAP_UNSET_TEXT = 'This site was paired before the consent model, so no tier cap is stored here and the effective tier falls back to T1: set the cap in wp-admin (Settings > Overlord WP Fleet) or re-pair to grant T3.';
+	public const CAP_UNSET_TEXT = 'This site was paired before the consent model, so no tier cap is stored here and the effective tier falls back to T1: set the cap in wp-admin (Overlord Fleet > Settings) or re-pair to grant T3.';
 
 	/**
 	 * Record the tier the human granted at pairing (consent screen) as cap and ceiling. With a

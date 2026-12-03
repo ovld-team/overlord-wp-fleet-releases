@@ -36,7 +36,7 @@ class Ovp_Module_Fleet extends Ovp_Module_Base {
 				Ovp_Fleet::info(),
 				array(
 					'paired'      => Ovp_Keys::is_bound(),
-					'self_update' => Ovp_Self_Update::status_block(),
+					'self_update' => class_exists( 'Ovp_Self_Update' ) ? Ovp_Self_Update::status_block() : array( 'capable' => false, 'reason' => 'not_in_build' ),
 					'heartbeat' => array(
 						'at'      => (int) ( $state['at'] ?? 0 ),
 						'ok'      => ! empty( $state['ok'] ),
@@ -132,6 +132,9 @@ class Ovp_Module_Fleet extends Ovp_Module_Base {
 		) {
 			return $this->error( 'ovp_bad_self_update', 'Body must be {"cmd":"self_update","site_id":"<this site>","version":"X.Y.Z","sha256":"<64 hex>"}.', 400 );
 		}
+		if ( ! class_exists( 'Ovp_Self_Update' ) ) {
+			return $this->error( 'ovp_not_in_build', 'This build of the plugin has no self-updater; update it from the Plugins screen.', 501 );
+		}
 		$r = Ovp_Self_Update::remote_update( $b );
 		return is_wp_error( $r ) ? $this->error( $r->get_error_code(), $r->get_error_message(), 409 ) : $this->success( $r );
 	}
@@ -145,6 +148,9 @@ class Ovp_Module_Fleet extends Ovp_Module_Base {
 			|| ! is_string( $b['from_version'] ?? null ) || 1 !== preg_match( '/^\d{1,3}\.\d{1,3}\.\d{1,3}$/', $b['from_version'] )
 		) {
 			return $this->error( 'ovp_bad_self_rollback', 'Body must be {"cmd":"self_rollback","site_id":"<this site>","from_version":"X.Y.Z"}.', 400 );
+		}
+		if ( ! class_exists( 'Ovp_Self_Update' ) ) {
+			return $this->error( 'ovp_not_in_build', 'This build of the plugin has no self-updater.', 501 );
 		}
 		$r = Ovp_Self_Update::remote_rollback( $b );
 		return is_wp_error( $r ) ? $this->error( $r->get_error_code(), $r->get_error_message(), 409 ) : $this->success( $r );

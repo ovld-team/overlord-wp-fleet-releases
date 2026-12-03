@@ -100,7 +100,7 @@ class Ovp_Bridge {
 							array(
 								'ok'      => false,
 								'error'   => 'legacy_endpoint_removed',
-								'message' => 'This site now runs Overlord WP Fleet 2.0. The old token API is gone. An administrator must pair the site again in wp-admin (Settings > Overlord WP Fleet).',
+								'message' => 'This site now runs Overlord WP Fleet 2.0. The old token API is gone. An administrator must pair the site again in wp-admin (Overlord Fleet > Settings).',
 							),
 							410
 						);

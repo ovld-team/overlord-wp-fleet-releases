@@ -48,7 +48,12 @@ abstract class Ovp_Module_Base {
 			$declared = Ovp_Proto::parse_tier( (string) $args['ovp_tier'] );
 			unset( $args['ovp_tier'] );
 		}
-		self::$registry[] = array( 'method' => $method, 'path' => $path, 'declared' => $declared );
+		// Above this build's maximum tier (wporg flavor: T3 routes): never registered. Without Ovp_Auth (a unit
+		// test loading one module) no route can authorise anyway: the permission callback needs it.
+		if ( class_exists( 'Ovp_Auth', false ) && ! Ovp_Auth::route_in_build( $method, $path, $declared ) ) {
+			return;
+		}
+		self::$registry[] =array( 'method' => $method, 'path' => $path, 'declared' => $declared );
 		register_rest_route(
 			OVP_FLEET_REST_NAMESPACE,
 			$path,

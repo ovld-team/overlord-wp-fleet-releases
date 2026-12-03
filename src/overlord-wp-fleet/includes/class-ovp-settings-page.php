@@ -1,8 +1,10 @@
 <?php
 /**
- * Settings > Overlord WP Fleet: connection mode, pairing with a one-time code (with an explicit
- * consent screen that states the tier being granted), status, tier cap and timed god window,
- * unpair, update check.
+ * Overlord Fleet > Settings (2.2.0; before that Settings > Overlord WP Fleet, whose URL still works):
+ * connection mode, pairing with a one-time code (with an explicit consent screen that states the tier
+ * being granted), status, tier cap and timed god window, unpair, update check.
+ *
+ * The updater, self-update and release classes may be absent (a stripped build); every use is guarded.
  *
  * Every action needs manage_options and its own nonce. Consent happens once, at pairing: the tier
  * shown there becomes the cap. The cap setters live in Ovp_Tiers and verify the `ovp_set_cap`
@@ -21,16 +23,25 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class Ovp_Settings_Page {
 
+	/** The old Settings > Overlord WP Fleet slug; that URL now redirects to the Settings page of the Overlord Fleet menu. */
 	public const SLUG = 'overlord-wp-fleet';
 
-	private const TIER_LABELS = array(
+	public const TIER_LABELS = array(
 		0 => 'T0 Read only',
 		1 => 'T1 Safe edits (content and media; every change needs a two-step confirmation)',
 		2 => 'T2 Structural (plugins, themes, users, options, search-replace, ZIP uploads, database writes)',
 		3 => 'T3 Full control (raw SQL, read and write any file including this plugin, replace or delete this plugin, administrator login links)',
 	);
 
+	/**
+	 * admin_menu (hooked by Ovp_Bridge). Builds the Overlord Fleet menu (Ovp_Admin), which also keeps the
+	 * old Settings URL working; falls back to the old single Settings page if the admin classes are absent.
+	 */
 	public static function register_menu(): void {
+		if ( class_exists( 'Ovp_Admin' ) ) {
+			Ovp_Admin::register_menu();
+			return;
+		}
 		add_options_page(
 			__( 'Overlord WP Fleet', 'overlord-wp-fleet' ),
 			__( 'Overlord WP Fleet', 'overlord-wp-fleet' ),
@@ -152,6 +163,9 @@ class Ovp_Settings_Page {
 
 			case 'check_update':
 				check_admin_referer( 'ovp_check_update' );
+				if ( ! class_exists( 'Ovp_Release' ) ) {
+					return $fail( __( 'This build has no signed-release updater.', 'overlord-wp-fleet' ) );
+				}
 				$r = Ovp_Release::current( true );
 				// Let WordPress see the fresh answer now instead of at its next 12 h check.
 				delete_site_transient( 'update_plugins' );
@@ -178,7 +192,7 @@ class Ovp_Settings_Page {
 			case 'set_auto_update':
 				// Nonce is verified inside admin_set_auto(); a remote-seen request or a user without update_plugins is refused there.
 				$want = '1' === self::post_str( 'auto_update' );
-				if ( ! Ovp_Updater::admin_set_auto( $want, self::post_str( '_wpnonce' ) ) ) {
+				if ( ! class_exists( 'Ovp_Updater' ) || ! Ovp_Updater::admin_set_auto( $want, self::post_str( '_wpnonce' ) ) ) {
 					return $fail( __( 'Could not change the automatic update setting.', 'overlord-wp-fleet' ) );
 				}
 				$out['notice'] = $want
@@ -188,6 +202,9 @@ class Ovp_Settings_Page {
 
 			case 'self_restore':
 				// Nonce, manage_options and not-remote are all checked inside admin_restore().
+				if ( ! class_exists( 'Ovp_Self_Update' ) ) {
+					return $fail( __( 'This build has no self-update.', 'overlord-wp-fleet' ) );
+				}
 				$r             = Ovp_Self_Update::admin_restore( self::post_str( '_wpnonce' ) );
 				$out['notice'] = $r['message'];
 				$out['type']   = $r['ok'] ? 'success' : 'error';
@@ -259,8 +276,11 @@ class Ovp_Settings_Page {
 		}
 		$res = 'POST' === ( $_SERVER['REQUEST_METHOD'] ?? '' ) ? self::handle_post() : array( 'notice' => '', 'type' => 'success', 'review' => null );
 
-		echo '<div class="wrap"><h1>' . esc_html__( 'Overlord WP Fleet', 'overlord-wp-fleet' ) . '</h1>';
-		echo '<style>.ovp-card{background:#fff;border:1px solid #c3c4c7;padding:12px 16px;margin:16px 0;max-width:860px}.ovp-card h2{margin-top:0}.ovp-god{border-left:4px solid #b32d2e;background:#fcf0f1;padding:10px 14px;margin:10px 0}.ovp-kv td{padding:4px 12px 4px 0;vertical-align:top}.ovp-mono{font-family:monospace;word-break:break-all}</style>';
+		if ( class_exists( 'Ovp_Admin' ) ) {
+			Ovp_Admin::open( Ovp_Admin::SETTINGS, __( 'Overlord WP Fleet settings', 'overlord-wp-fleet' ) ); // Styles: assets/admin.css.
+		} else {
+			echo '<div class="wrap"><h1>' . esc_html__( 'Overlord WP Fleet', 'overlord-wp-fleet' ) . '</h1>';
+		}
 		if ( '' !== $res['notice'] ) {
 			$cls = 'error' === $res['type'] ? 'notice-error' : ( 'warning' === $res['type'] ? 'notice-warning' : ( 'info' === $res['type'] ? 'notice-info' : 'notice-success' ) );
 			echo '<div class="notice ' . esc_attr( $cls ) . '"><p>' . esc_html( $res['notice'] ) . '</p></div>';
@@ -284,17 +304,26 @@ class Ovp_Settings_Page {
 	}
 
 	private static function render_updates(): void {
+		if ( ! class_exists( 'Ovp_Release' ) ) {
+			echo '<div class="ovp-card" id="ovp-updates"><h2>' . esc_html__( 'Updates', 'overlord-wp-fleet' ) . '</h2><table class="ovp-kv">';
+			self::row( __( 'Installed version', 'overlord-wp-fleet' ), OVP_FLEET_VERSION );
+			echo '</table><p class="description">' . esc_html__( 'This build has no signed self-updater. Update it from the Plugins screen.', 'overlord-wp-fleet' ) . '</p></div>';
+			return;
+		}
 		$r    = Ovp_Release::cached(); // No network on page load; "Check now" refetches.
 		$idx  = is_array( $r['index'] ) ? $r['index'] : null;
 		$keys = array_keys( Ovp_Release::RELEASE_KEYS );
-		echo '<div class="ovp-card"><h2>' . esc_html__( 'Updates', 'overlord-wp-fleet' ) . '</h2><table class="ovp-kv">';
-		$st_auto = Ovp_Updater::auto_status();
-		self::row(
-			__( 'Automatic updates', 'overlord-wp-fleet' ),
-			'off' === $st_auto
-				? __( 'OFF (turned off by an admin)', 'overlord-wp-fleet' )
-				: ( 'on' === $st_auto ? __( 'ON (turned on by an admin)', 'overlord-wp-fleet' ) : __( 'ON (default)', 'overlord-wp-fleet' ) )
-		);
+		echo '<div class="ovp-card" id="ovp-updates"><h2>' . esc_html__( 'Updates', 'overlord-wp-fleet' ) . '</h2><table class="ovp-kv">';
+		$has_updater = class_exists( 'Ovp_Updater' );
+		if ( $has_updater ) {
+			$st_auto = Ovp_Updater::auto_status();
+			self::row(
+				__( 'Automatic updates', 'overlord-wp-fleet' ),
+				'off' === $st_auto
+					? __( 'OFF (turned off by an admin)', 'overlord-wp-fleet' )
+					: ( 'on' === $st_auto ? __( 'ON (turned on by an admin)', 'overlord-wp-fleet' ) : __( 'ON (default)', 'overlord-wp-fleet' ) )
+			);
+		}
 		self::row( __( 'Installed version', 'overlord-wp-fleet' ), OVP_FLEET_VERSION );
 		self::row( __( 'Latest signed release', 'overlord-wp-fleet' ), null !== $idx ? (string) $idx['version'] : __( 'none', 'overlord-wp-fleet' ) );
 		self::row( __( 'Signature verified', 'overlord-wp-fleet' ), $r['verified'] ? __( 'yes', 'overlord-wp-fleet' ) : __( 'no', 'overlord-wp-fleet' ) );
@@ -314,7 +343,9 @@ class Ovp_Settings_Page {
 		submit_button( __( 'Check now', 'overlord-wp-fleet' ), 'secondary', 'submit', false );
 		echo '</form>';
 
-		if ( Ovp_Proto::remote_seen() || ! current_user_can( 'update_plugins' ) ) {
+		if ( ! $has_updater ) {
+			echo '<p class="description">' . esc_html__( 'This build does not update itself automatically.', 'overlord-wp-fleet' ) . '</p>';
+		} elseif ( Ovp_Proto::remote_seen() || ! current_user_can( 'update_plugins' ) ) {
 			echo '<p class="description">' . esc_html__( 'Automatic updates can only be changed by an administrator who can update plugins.', 'overlord-wp-fleet' ) . '</p>';
 		} else {
 			echo '<form method="post" style="margin-top:12px">';
@@ -330,8 +361,14 @@ class Ovp_Settings_Page {
 			);
 			echo '</form>';
 		}
-		echo '<p class="description">' . esc_html__( 'This plugin, and only this plugin, updates itself automatically by default. Only signed, newer releases are installed; the previous version is kept and restored if the new one fails. Nothing else on this site (WordPress, other plugins, themes, content) is updated automatically by this setting. Only a person in wp-admin can change it; a remote request cannot.', 'overlord-wp-fleet' ) . '</p>';
+		if ( $has_updater ) {
+			echo '<p class="description">' . esc_html__( 'This plugin, and only this plugin, updates itself automatically by default. Only signed, newer releases are installed; the previous version is kept and restored if the new one fails. Nothing else on this site (WordPress, other plugins, themes, content) is updated automatically by this setting. Only a person in wp-admin can change it; a remote request cannot.', 'overlord-wp-fleet' ) . '</p>';
+		}
 
+		if ( ! class_exists( 'Ovp_Self_Update' ) ) {
+			echo '</div>';
+			return;
+		}
 		$st = Ovp_Self_Update::state();
 		echo '<table class="ovp-kv">';
 		self::row( __( 'Last result', 'overlord-wp-fleet' ), (string) ( $st['state'] ?? '' ) !== '' ? (string) $st['state'] : __( 'none', 'overlord-wp-fleet' ) );
@@ -524,25 +561,17 @@ class Ovp_Settings_Page {
 		echo '</form></div>';
 	}
 
-	/** Read-only card: how to connect an AI agent to the master. No secret is shown or stored. */
+	/**
+	 * The AI-agent connect card (MCP URL, snippets, site agent keys) lives on the AI agent page of the
+	 * Overlord Fleet menu (Ovp_Admin_Agent); this card only points there.
+	 */
 	private static function render_agent_connect(): void {
-		$info = Ovp_Module_Site_Info::agent_connect_info();
-		$snip = (array) $info['snippets'];
+		if ( ! class_exists( 'Ovp_Admin_Agent' ) ) {
+			return;
+		}
 		echo '<div class="ovp-card"><h2>' . esc_html__( 'Connect an AI agent', 'overlord-wp-fleet' ) . '</h2>';
-		echo '<p>' . esc_html__( 'AI agents talk to your Fleet master, not to this site. Create a personal API token in the Fleet panel and put it in place of YOUR_FLEET_API_TOKEN. This page never shows or stores a token.', 'overlord-wp-fleet' ) . '</p>';
-		echo '<table class="ovp-kv">';
-		self::row( __( 'MCP URL', 'overlord-wp-fleet' ), (string) $info['mcp_url'], true );
-		if ( '' !== (string) $info['site'] ) {
-			self::row( __( 'Site id (the "site" argument)', 'overlord-wp-fleet' ), (string) $info['site'], true );
-		}
-		echo '</table>';
-		foreach ( array( 'claude_code' => 'Claude Code', 'cursor' => 'Cursor (.cursor/mcp.json)', 'generic' => 'Other MCP clients' ) as $k => $label ) {
-			echo '<h3>' . esc_html( $label ) . '</h3><pre class="ovp-mono" style="white-space:pre-wrap;background:#f6f7f7;padding:8px">' . esc_html( (string) ( $snip[ $k ] ?? '' ) ) . '</pre>';
-		}
-		foreach ( (array) $info['notes'] as $n ) {
-			echo '<p class="description">' . esc_html( (string) $n ) . '</p>';
-		}
-		echo '</div>';
+		echo '<p>' . esc_html__( 'The MCP URL, ready-to-paste Claude Code and Cursor snippets and the site agent keys are on the AI agent page.', 'overlord-wp-fleet' ) . '</p>';
+		echo '<p><a class="button" href="' . esc_url( Ovp_Admin::url( Ovp_Admin::AGENT ) ) . '">' . esc_html__( 'Open the AI agent page', 'overlord-wp-fleet' ) . '</a></p></div>';
 	}
 
 	private static function render_maintenance(): void {

@@ -90,6 +90,43 @@ final class Ovp_Keys {
 		return false === $out ? null : $out;
 	}
 
+	/**
+	 * Seal a small secret for storage in wp_options (relay token). Same scheme as the SMTP password
+	 * (Ovp_Module_Mail::seal): XSalsa20-Poly1305 secretbox under a key derived from the wp-config secrets,
+	 * with a per-purpose $label so a sealed value of one purpose never opens as another. Null when no
+	 * strong secret or no sodium is available (the caller refuses to store).
+	 */
+	public static function seal_secret( string $plain, string $label ): ?string {
+		try {
+			$key = hash_hmac( 'sha256', $label, self::wrap_key(), true );
+		} catch ( RuntimeException $e ) {
+			return null;
+		}
+		if ( ! function_exists( 'sodium_crypto_secretbox' ) ) {
+			return null;
+		}
+		$nonce = random_bytes( SODIUM_CRYPTO_SECRETBOX_NONCEBYTES );
+		return 'v1:' . base64_encode( $nonce . sodium_crypto_secretbox( $plain, $nonce, $key ) );
+	}
+
+	/** Open a value from seal_secret(); '' when it cannot be opened (other salts, other label, corrupt). */
+	public static function unseal_secret( string $stored, string $label ): string {
+		if ( ! str_starts_with( $stored, 'v1:' ) || ! function_exists( 'sodium_crypto_secretbox_open' ) ) {
+			return '';
+		}
+		try {
+			$key = hash_hmac( 'sha256', $label, self::wrap_key(), true );
+		} catch ( RuntimeException $e ) {
+			return '';
+		}
+		$raw = base64_decode( substr( $stored, 3 ), true );
+		if ( false === $raw || strlen( $raw ) <= SODIUM_CRYPTO_SECRETBOX_NONCEBYTES ) {
+			return '';
+		}
+		$out = sodium_crypto_secretbox_open( substr( $raw, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES ), substr( $raw, 0, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES ), $key );
+		return false === $out ? '' : $out;
+	}
+
 	/** HMAC key for T1 confirm tokens: wp-config secret mixed with a stored random. */
 	public static function confirm_key(): string {
 		$d = self::load();
