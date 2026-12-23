@@ -3,7 +3,7 @@
  * Plugin Name:       Overlord WP Fleet
  * Plugin URI:        https://overlord.team
  * Description:       Signed, tiered remote management for WordPress: content, media, SEO, plugins, themes, users, options, database, files and backups, plus SMTP and email templates, Gutenberg block tools, a free security audit and hardening, and AI-agent (MCP) connect help. Every request is Ed25519-signed, replay-protected and limited by a tier cap you control.
- * Version:           2.2.0
+ * Version:           2.3.0
  * Update URI:        https://github.com/ovld-team/overlord-wp-fleet-releases
  * Requires at least: 6.0
  * Requires PHP:      8.3
@@ -57,13 +57,13 @@ unset( $ovp_php_id );
  * (autopair, legacy deactivation and credential wipe) is Ovp_Migration.
  */
 
-define( 'OVP_FLEET_VERSION', '2.2.0' );
+define( 'OVP_FLEET_VERSION', '2.3.0' );
 define( 'OVP_FLEET_FILE', __FILE__ );
 
 /*
  * Values that belonged to the removed bearer-token scheme (TOKEN/HOP) are mapped to option names
  * that are never written, so nothing can resurrect a token. The service-user login/meta keep their
- * 1.x values on purpose: it is the same hidden administrator account, so the migration reuses it.
+ * 1.x values on purpose: it is the same administrator account, so the migration reuses it.
  */
 define( 'OVP_FLEET_PLUGIN_NAME', 'Overlord WP Fleet' );
 define( 'OVP_FLEET_DIR', plugin_dir_path( __FILE__ ) );
@@ -73,8 +73,6 @@ define( 'OVP_FLEET_LOG_OPTION', 'ovp_request_log' );
 define( 'OVP_FLEET_LOG_MAX', 100 );
 define( 'OVP_FLEET_SERVICE_USER_LOGIN', 'mcp_bridge_service' );
 define( 'OVP_FLEET_SERVICE_USER_META', 'mcp_bridge_service_account' );
-define( 'OVP_FLEET_TOKEN_OPTION', 'ovp_removed_legacy_token' );
-define( 'OVP_FLEET_HOP_OPTION', 'ovp_removed_legacy_hop' );
 
 // Protocol, keys, tiers and the data layers.
 require_once OVP_FLEET_DIR . 'includes/class-ovp-proto.php';
@@ -95,6 +93,7 @@ require_once OVP_FLEET_DIR . 'includes/class-ovp-agent-keys.php';
 require_once OVP_FLEET_DIR . 'includes/class-ovp-errors.php';
 require_once OVP_FLEET_DIR . 'includes/class-ovp-chunk.php';
 require_once OVP_FLEET_DIR . 'includes/class-ovp-migrate-util.php';
+require_once OVP_FLEET_DIR . 'includes/class-ovp-change.php';
 require_once OVP_FLEET_DIR . 'includes/class-ovp-fatal.php';
 require_once OVP_FLEET_DIR . 'includes/class-ovp-release.php';
 require_once OVP_FLEET_DIR . 'includes/class-ovp-self-update.php';
@@ -126,6 +125,7 @@ require_once OVP_FLEET_DIR . 'includes/modules/class-module-site-clone.php';
 require_once OVP_FLEET_DIR . 'includes/modules/class-module-ops-login.php';
 require_once OVP_FLEET_DIR . 'includes/modules/class-module-updates.php';
 require_once OVP_FLEET_DIR . 'includes/modules/class-module-backup.php';
+require_once OVP_FLEET_DIR . 'includes/modules/class-module-restore.php';
 require_once OVP_FLEET_DIR . 'includes/modules/class-module-migrate.php';
 require_once OVP_FLEET_DIR . 'includes/modules/class-module-media-push.php';
 require_once OVP_FLEET_DIR . 'includes/modules/class-module-maintenance.php';

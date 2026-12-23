@@ -82,8 +82,12 @@ class Ovp_Module_Fleet extends Ovp_Module_Base {
 		if ( ! isset( $b['cap'] ) || ! is_int( $b['cap'] ) ) {
 			return $this->error( 'ovp_bad_cap', 'cap must be an integer 0..3.', 400 );
 		}
-		if ( ! Ovp_Tiers::remote_set_cap( $b['cap'], Ovp_Auth::signed_tier(), ! empty( $b['human_override'] ) ) ) {
-			return $this->error( 'ovp_cap_refused', 'The cap can be lowered freely. It can be raised by a request signed at T3 up to the tier granted at pairing when raising is on, or to any tier (up to the build maximum) when the master confirms a human-requested, two-call-confirmed T3 raise. Otherwise change it in wp-admin.', 403 );
+		$set = Ovp_Tiers::remote_set_cap( $b['cap'], Ovp_Auth::signed_tier(), ! empty( $b['human_override'] ) );
+		if ( 'owner_locked' === $set ) {
+			return $this->error( 'ovp_owner_locked', 'The site owner set the tier cap in wp-admin, so it cannot be raised above that choice remotely. Ask the owner to raise it in wp-admin (Overlord Fleet > Settings).', 403 );
+		}
+		if ( true !== $set ) {
+			return $this->error( 'ovp_cap_refused', 'The cap can be lowered freely. It can be raised by a request signed at T3 up to the tier granted at pairing when raising is on, or to any tier (up to the build maximum) when the master confirms a human-requested, two-call-confirmed T3 raise and the owner has not set the cap in wp-admin. Otherwise change it in wp-admin.', 403 );
 		}
 		return $this->success( array( 'tier_cap' => Ovp_Tiers::name( Ovp_Tiers::cap_state()['cap'] ) ) );
 	}

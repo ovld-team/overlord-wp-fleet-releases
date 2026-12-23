@@ -11,6 +11,8 @@
  *                 across pages by byte offset (the row is regenerated on each page).
  * - backup/files  ustar tar stream of wp-content/{plugins,mu-plugins,themes}, paged by
  *                 (sorted path, byte offset) cursor. No temp files, no PharData.
+ * What a page could not hold is named in its problems[] and makes its complete false. In the tar, an
+ * unreadable file or folder is replaced by a text file <path>.NOT-BACKED-UP.txt.
  *
  * Every response stays under max_bytes raw (default 3MB, max 5MB; base64 + JSON < 8MB,
  * the proxy readCappedBody ceiling). The dump is NOT point-in-time consistent across
@@ -29,13 +31,16 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class Ovp_Module_Backup extends Ovp_Module_Base {
 
-	public const BANNER = 'RESTORE-GRADE: all tables of the site DB, DROP+CREATE+one INSERT per row, binary-safe, no row skipping, wp-config/core not included. Not point-in-time consistent across HTTP pages.';
+	public const BANNER = 'RESTORE-GRADE: all tables of the site DB, DROP+CREATE+one INSERT per row, binary-safe, no row skipping, wp-config/core not included. complete:false and problems[] name every file or table that could not be read whole. Not point-in-time consistent across HTTP pages.';
 
 	private const DEFAULT_PAGE = 3000000;
 	private const MAX_PAGE     = 5000000;
 	private const MIN_PAGE     = 100000;
 	private const TIME_BUDGET  = 20.0;
 	private const FILE_TARGETS = array( 'plugins', 'mu-plugins', 'themes' );
+
+	/** @var array<int, array<string, mixed>> what this answer does not hold whole: table or path, and reason */
+	private array $problems = array();
 
 	public function register_routes(): void {
 		$this->route( 'GET', 'backup/plan', array( $this, 'plan' ) );
@@ -95,6 +100,8 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 		if ( function_exists( 'set_time_limit' ) ) {
 			@set_time_limit( 120 );
 		}
+		$this->problems = array();
+
 		$body   = (array) $request->get_json_params();
 		$budget = $this->page_budget( $body['max_bytes'] ?? 0 );
 		$cursor = $this->decode_cursor( (string) ( $body['cursor'] ?? '' ) );
@@ -128,7 +135,7 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 	/**
 	 * @return array<int, string>
 	 */
-	private function string_list( mixed $raw ): array {
+	protected function string_list( mixed $raw ): array {
 		$out = array();
 		if ( is_array( $raw ) ) {
 			foreach ( $raw as $item ) {
@@ -144,7 +151,7 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 	 * Dedicated connection: never the shared $wpdb handle (its charset, sql_mode and
 	 * time_zone must not be touched).
 	 */
-	private function connect(): mysqli|WP_Error {
+	protected function connect(): mysqli|WP_Error {
 		global $wpdb;
 		if ( ! class_exists( 'mysqli' ) ) {
 			return $this->error( 'mcp_bridge_backup_failed', 'mysqli is not available.', 500 );
@@ -270,6 +277,9 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 			$table = $cur['t'];
 			if ( ! in_array( $table, $tables, true ) ) {
 				// Table vanished between pages: continue with the next name after it.
+				if ( 1 === $cur['r'] ) {
+					$this->problems[] = array( 'table' => $table, 'reason' => 'dropped_while_read' );
+				}
 				$next = $this->next_table( $tables, $table );
 				if ( '' === $next ) {
 					$finished = true;
@@ -355,6 +365,8 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 			'sha256'      => hash( 'sha256', $out ),
 			'segments'    => $segments,
 			'tables_done' => $done,
+			'complete'    => array() === $this->problems,
+			'problems'    => $this->problems,
 			'next_cursor' => $finished ? '' : $next,
 			'done'        => $finished,
 		);
@@ -365,7 +377,7 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 	 * @param array<int, string> $exclude
 	 * @return array<int, string>
 	 */
-	private function table_names( mysqli $db, array $only, array $exclude ): array {
+	protected function table_names( mysqli $db, array $only, array $exclude ): array {
 		$names = array();
 		$res   = $db->query( "SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'" );
 		if ( $res instanceof mysqli_result ) {
@@ -397,7 +409,7 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 		return '';
 	}
 
-	private function quote_ident( string $name ): string {
+	protected function quote_ident( string $name ): string {
 		return '`' . str_replace( '`', '``', $name ) . '`';
 	}
 
@@ -411,7 +423,7 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 		return is_array( $row ) ? (string) ( $row[1] ?? '' ) : '';
 	}
 
-	private function checksum_table( mysqli $db, string $table ): ?string {
+	protected function checksum_table( mysqli $db, string $table ): ?string {
 		$res = $db->query( 'CHECKSUM TABLE ' . $this->quote_ident( $table ) );
 		if ( ! $res instanceof mysqli_result ) {
 			return null;
@@ -514,7 +526,7 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 		$conds = array();
 		if ( $table === $wpdb->options && in_array( 'option_name', array_column( $meta['cols'], 'name' ), true ) ) {
 			// Never stream this plugin's key store, connection or tier options (a restore must not clone keys).
-			$conds[] = "option_name NOT LIKE 'ovp\\_%' AND option_name NOT LIKE '\\_ovp\\_%' AND option_name NOT LIKE 'mcp\\_bridge\\_%'";
+			$conds[] = Ovp_Migrate_Util::PRIVATE_OPTIONS_SQL;
 		}
 		if ( array() !== $meta['pk'] ) {
 			$pk_cols = array();
@@ -536,7 +548,9 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 			if ( array() !== $conds ) {
 				$sql .= ' WHERE ' . implode( ' AND ', $conds );
 			}
-			$sql .= ' LIMIT ' . $limit . ' OFFSET ' . (int) $cur['o'];
+			// No primary key: only the order of all columns is the same on every page.
+			$all  = array_map( fn( array $col ): string => $this->quote_ident( $col['name'] ), $meta['cols'] );
+			$sql .= ' ORDER BY ' . implode( ',', $all ) . ' LIMIT ' . $limit . ' OFFSET ' . (int) $cur['o'];
 		}
 		$res = $db->query( $sql );
 		if ( ! $res instanceof mysqli_result ) {
@@ -585,8 +599,8 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 
 	/**
 	 * Body: cursor, max_bytes, targets[] (subset of plugins, mu-plugins, themes).
-	 * Cursor = base64url(json {p: last path, o: byte offset inside that entry, d: 1 when the
-	 * end-of-archive blocks were already sent}). Tar entry paths are "wp-content/<dir>/...".
+	 * Cursor = base64url(json {p: last path, o: byte offset inside that entry, s: size, m: mtime and
+	 * x: 1 when the note of an unreadable file takes its place, all three as in the header that was already sent}). Tar entry paths are "wp-content/<dir>/...".
 	 *
 	 * @param WP_REST_Request<array<string, mixed>> $request
 	 */
@@ -594,6 +608,8 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 		if ( function_exists( 'set_time_limit' ) ) {
 			@set_time_limit( 120 );
 		}
+		$this->problems = array();
+
 		$body   = (array) $request->get_json_params();
 		$budget = $this->page_budget( $body['max_bytes'] ?? 0 );
 		$want   = array_values( array_intersect( $this->string_list( $body['targets'] ?? null ), self::FILE_TARGETS ) );
@@ -602,6 +618,7 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 		}
 		$cur_p = '';
 		$cur_o = 0;
+		$sent  = array();
 		$raw   = (string) ( $body['cursor'] ?? '' );
 		if ( '' !== $raw ) {
 			$json = base64_decode( strtr( $raw, '-_', '+/' ), true );
@@ -611,6 +628,7 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 			}
 			$cur_p = $data['p'];
 			$cur_o = max( 0, (int) ( $data['o'] ?? 0 ) );
+			$sent  = $cur_o > 0 && isset( $data['s'], $data['m'] ) ? $data : array(); // Pages of an older version have no size.
 		}
 
 		$list = $this->list_tree( $want );
@@ -622,23 +640,43 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 				++$idx;
 			}
 		}
+		if ( array() !== $sent && ( $idx >= $n || $list[ $idx ]['rel'] !== $cur_p ) ) {
+			// Deleted between two pages: the header promised its size, so the rest is filled up.
+			array_splice( $list, $idx, 0, array( array( 'rel' => $cur_p, 'abs' => '', 'size' => 0, 'mtime' => 0, 'mode' => 0644, 'dir' => false ) ) );
+			++$n;
+		}
 		$deadline = microtime( true ) + self::TIME_BUDGET;
 		$next     = '';
 		for ( ; $idx < $n; $idx++ ) {
 			$entry  = $list[ $idx ];
 			$offset = ( '' !== $cur_p && $entry['rel'] === $cur_p ) ? $cur_o : 0;
+			$room   = $budget - strlen( $out );
+			if ( $room <= 0 || microtime( true ) > $deadline ) {
+				$next = $this->tar_cursor( $list[ $idx ]['rel'], $offset, $entry );
+				break;
+			}
+			$first = $entry['rel'] === $cur_p ? $sent : array();
+			if ( array() === $first ? ! is_readable( $entry['abs'] ) : ! empty( $first['x'] ) ) {
+				$entry['text'] = 'This ' . ( $entry['dir'] ? 'folder' : 'file' ) . " could not be read, so it is not in this backup.\n";
+				$entry         = array( 'rel' => rtrim( $entry['rel'], '/' ) . '.NOT-BACKED-UP.txt', 'size' => strlen( $entry['text'] ), 'mode' => 0644, 'dir' => false ) + $entry;
+				if ( array() === $first ) {
+					$this->problems[] = array( 'path' => $list[ $idx ]['rel'], 'reason' => 'unreadable' );
+				}
+			}
+			if ( array() !== $first ) {
+				if ( empty( $first['x'] ) && ( (int) $first['s'] !== $entry['size'] || (int) $first['m'] !== $entry['mtime'] ) ) {
+					$this->problems[] = array( 'path' => $cur_p, 'reason' => 'changed_while_read' );
+				}
+				$entry['size']  = max( 0, (int) $first['s'] );
+				$entry['mtime'] = max( 0, (int) $first['m'] );
+			}
 			$head   = $this->tar_header( $entry );
 			$size   = $entry['size'];
 			$total  = strlen( $head ) + $size + ( ( 512 - ( $size % 512 ) ) % 512 );
-			$room   = $budget - strlen( $out );
-			if ( $room <= 0 || microtime( true ) > $deadline ) {
-				$next = $this->tar_cursor( $entry['rel'], $offset );
-				break;
-			}
 			$want_bytes = min( $room, $total - $offset );
 			$out       .= $this->tar_slice( $entry, $head, $offset, $want_bytes );
 			if ( $offset + $want_bytes < $total ) {
-				$next = $this->tar_cursor( $entry['rel'], $offset + $want_bytes );
+				$next = $this->tar_cursor( $list[ $idx ]['rel'], $offset + $want_bytes, $entry );
 				break;
 			}
 		}
@@ -655,14 +693,17 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 				'bytes'       => strlen( $out ),
 				'sha256'      => hash( 'sha256', $out ),
 				'files_total' => $n,
+				'complete'    => array() === $this->problems,
+				'problems'    => $this->problems,
 				'next_cursor' => $next,
 				'done'        => $finished,
 			)
 		);
 	}
 
-	private function tar_cursor( string $rel, int $offset ): string {
-		return rtrim( strtr( base64_encode( (string) wp_json_encode( array( 'p' => $rel, 'o' => $offset ) ) ), '+/', '-_' ), '=' );
+	/** @param array<string, mixed> $entry as sent */
+	private function tar_cursor( string $rel, int $offset, array $entry ): string {
+		return rtrim( strtr( base64_encode( (string) wp_json_encode( array( 'p' => $rel, 'o' => $offset, 's' => $entry['size'], 'm' => $entry['mtime'], 'x' => isset( $entry['text'] ) ? 1 : 0 ) ) ), '+/', '-_' ), '=' );
 	}
 
 	/**
@@ -679,7 +720,8 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 			}
 			$it = new RecursiveIteratorIterator(
 				new RecursiveDirectoryIterator( $root, FilesystemIterator::SKIP_DOTS ),
-				RecursiveIteratorIterator::SELF_FIRST
+				RecursiveIteratorIterator::SELF_FIRST,
+				RecursiveIteratorIterator::CATCH_GET_CHILD
 			);
 			foreach ( $it as $info ) {
 				if ( ! $info instanceof SplFileInfo || $info->isLink() ) {
@@ -743,7 +785,7 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 	/**
 	 * Bytes [offset, offset+len) of the entry stream = header + data + padding.
 	 *
-	 * @param array{rel:string,abs:string,size:int,mtime:int,mode:int,dir:bool} $e
+	 * @param array{rel:string,abs:string,size:int,mtime:int,mode:int,dir:bool,text?:string} $e
 	 */
 	private function tar_slice( array $e, string $head, int $offset, int $len ): string {
 		$out  = '';
@@ -762,14 +804,18 @@ class Ovp_Module_Backup extends Ovp_Module_Base {
 		if ( $data_off < $size && ! $e['dir'] ) {
 			$take = min( $len, $size - $data_off );
 			$buf  = '';
-			$fh   = @fopen( $e['abs'], 'rb' );
+			$fh   = isset( $e['text'] ) || '' === $e['abs'] ? false : @fopen( $e['abs'], 'rb' );
 			if ( false !== $fh ) {
 				fseek( $fh, $data_off );
-				$read = fread( $fh, $take );
+				$buf = (string) stream_get_contents( $fh, $take );
 				fclose( $fh );
-				$buf = is_string( $read ) ? $read : '';
+			} elseif ( isset( $e['text'] ) ) {
+				$buf = substr( $e['text'], $data_off, $take );
 			}
 			if ( strlen( $buf ) < $take ) {
+				if ( ! in_array( $e['rel'], array_column( $this->problems, 'path' ), true ) ) {
+					$this->problems[] = array( 'path' => $e['rel'], 'reason' => 'changed_while_read' );
+				}
 				$buf .= str_repeat( "\0", $take - strlen( $buf ) ); // file shrank mid-backup: keep tar valid.
 			}
 			$out    .= $buf;

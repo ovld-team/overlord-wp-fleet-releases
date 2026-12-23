@@ -1,6 +1,6 @@
 <?php
 /**
- * /ovp/v1/users/* — list/create/update/delete/set-role. The hidden MCP Bridge
+ * /ovp/v1/users/* — list/create/update/delete/set-role. The MCP Bridge
  * service account (see class-ovp-auth.php) is always excluded from list results.
  *
  * @package Overlord_WP_Fleet
@@ -57,6 +57,13 @@ class Ovp_Module_Users extends Ovp_Module_Base {
 			}
 		}
 		return function_exists( 'is_super_admin' ) && is_super_admin( (int) $user->ID );
+	}
+
+	private function role_error( string $role ): ?WP_Error {
+		if ( '' !== $role && null !== get_role( $role ) ) {
+			return null;
+		}
+		return $this->error( 'mcp_bridge_invalid_role', '' === $role ? 'Provide a role. An empty role would remove every role of the user.' : 'Unknown role: ' . $role . '.', 400 );
 	}
 
 	private function need_t3( WP_REST_Request $request ): ?WP_Error {
@@ -124,6 +131,10 @@ class Ovp_Module_Users extends Ovp_Module_Base {
 				return $gate;
 			}
 		}
+		$bad = $this->role_error( $role );
+		if ( null !== $bad ) {
+			return $bad;
+		}
 
 		$user_id = wp_insert_user(
 			array(
@@ -139,7 +150,11 @@ class Ovp_Module_Users extends Ovp_Module_Base {
 			return $this->error( 'mcp_bridge_create_user_failed', $user_id->get_error_message(), 400 );
 		}
 
-		return $this->success( $this->shape_user( get_user_by( 'id', $user_id ), true ) );
+		$out = $this->shape_user( get_user_by( 'id', $user_id ), true );
+		if ( ! isset( $body['user_pass'] ) ) {
+			$out['password_note'] = 'A random password was set and is not returned. The user sets one with "Lost your password?", or send user_pass with users_update.';
+		}
+		return $this->success( $out );
 	}
 
 	public function update_user( WP_REST_Request $request ): WP_REST_Response|WP_Error {
@@ -186,11 +201,29 @@ class Ovp_Module_Users extends Ovp_Module_Base {
 		}
 		$reassign = $request->get_param( 'reassign' ) ? (int) $request->get_param( 'reassign' ) : null;
 
+		if ( null !== $reassign && ( $reassign === $id || ! get_user_by( 'id', $reassign ) instanceof WP_User ) ) {
+			return $this->error( 'mcp_bridge_invalid_payload', 'reassign must be the id of another existing user.', 400 );
+		}
+		$owned = $this->owned_content( $id );
+		if ( $owned > 0 && null === $reassign && ! filter_var( $request->get_param( 'delete_content' ), FILTER_VALIDATE_BOOLEAN ) ) {
+			return new WP_Error(
+				'mcp_bridge_user_owns_content',
+				'User ' . $id . ' owns ' . $owned . ' posts, pages, media files or other entries, and WordPress deletes them with the user. Nothing was deleted. Send reassign (the id of another user) to keep them, or delete_content: true to delete them too.',
+				array( 'status' => 409, 'owned' => $owned )
+			);
+		}
+
 		if ( ! wp_delete_user( $id, $reassign ) ) {
 			return $this->error( 'mcp_bridge_delete_user_failed', 'Could not delete user.', 400 );
 		}
 
-		return $this->success( array( 'deleted' => $id ) );
+		return $this->success( array( 'deleted' => $id, 'content' => $owned, 'reassigned_to' => $reassign ) );
+	}
+
+	/** Entries of any post type and status, without revisions and unsaved drafts. */
+	private function owned_content( int $id ): int {
+		global $wpdb;
+		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_author = %d AND post_type <> 'revision' AND post_status <> 'auto-draft'", $id ) );
 	}
 
 	public function set_role( WP_REST_Request $request ): WP_REST_Response|WP_Error {
@@ -210,6 +243,10 @@ class Ovp_Module_Users extends Ovp_Module_Base {
 			if ( null !== $gate ) {
 				return $gate;
 			}
+		}
+		$bad = $this->role_error( $role );
+		if ( null !== $bad ) {
+			return $bad;
 		}
 
 		$user->set_role( $role );

@@ -16,7 +16,18 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class Ovp_Module_Search_Replace extends Ovp_Module_Base {
 
-	private const SKIP_OPTION_PREFIX = 'mcp_bridge_';
+	private const SKIP_OPTION_PREFIXES = array( 'mcp_bridge_', 'ovp_', '_ovp_' );
+
+	/** Post meta that belongs to one image: a rename of another image must not touch it. */
+	private const ATTACHMENT_META = array( '_wp_attached_file', '_wp_attachment_metadata' );
+
+	/** Entries of the skipped and failed lists in one answer; the counts are always complete. */
+	private const LIST_MAX = 100;
+
+	private const BATCH_BYTES = 4194304;
+
+	/** What Elementor generates again after its cache is cleared. */
+	private const ELEMENTOR_CACHE = array( '_elementor_css', '_elementor_element_cache', '_elementor_page_assets', '_elementor_global_css', '_elementor_assets_data' );
 
 	private const TEXT_TYPES = array(
 		'char',
@@ -47,54 +58,115 @@ class Ovp_Module_Search_Replace extends Ovp_Module_Base {
 	/** @var array<int, string> */
 	private array $extra_skip_options = array();
 
+	/** Set while one value is searched: the host was found, but only as the start of a longer host name. */
+	private bool $longer_host = false;
+
+	private bool $dry_run = true;
+
+	/** The Elementor cache is cleared in this run: its rows are not rewritten, a rollback could not find them again. */
+	private bool $clears_elementor = false;
+
+	/** Tier a rollback of this run needs. */
+	private string $tier = 'T2';
+
+	/** @var array<int, array<string, mixed>> cells and files found but not written yet */
+	private array $cells = array();
+	/** @var array<int, array<string, mixed>> */
+	private array $texts = array();
+	private int $pending = 0;
+
+	/** @var array<string, mixed> */
+	private array $report = array();
+
+	private function start( bool $dry_run, string $tier, bool $clear_elementor ): void {
+		$this->clears_elementor = $clear_elementor && class_exists( '\Elementor\Plugin' );
+		$this->dry_run = $dry_run;
+		$this->tier    = $tier;
+		$this->cells   = array();
+		$this->texts   = array();
+		$this->pending = 0;
+		$this->report  = array( 'tables' => array(), 'rows' => 0, 'replacements' => 0, 'files' => array(), 'skipped' => 0, 'skipped_list' => array(), 'failed' => 0, 'failed_list' => array(), 'snapshot_ids' => array() );
+	}
+
+	private function note( string $list, array $entry ): void {
+		++$this->report[ $list ];
+		if ( count( $this->report[ $list . '_list' ] ) < self::LIST_MAX ) {
+			$this->report[ $list . '_list' ][] = $entry;
+		}
+	}
+
+	/** Write what is pending; count only what was written. */
+	private function flush(): void {
+		$cells = array( 'changed' => $this->cells, 'failed' => array(), 'snapshot_ids' => array() );
+		$texts = array( 'changed' => $this->texts, 'failed' => array(), 'snapshot_ids' => array() );
+		if ( ! $this->dry_run ) {
+			$cells = Ovp_Change::write_cells( $this->cells, $this->tier );
+			$texts = Ovp_Change::write_files( $this->texts, $this->tier );
+		}
+		foreach ( $cells['changed'] as $c ) {
+			$this->report['tables'][ $c['table'] ] = ( $this->report['tables'][ $c['table'] ] ?? 0 ) + $c['count'];
+			$this->report['replacements']         += $c['count'];
+			++$this->report['rows'];
+		}
+		foreach ( $texts['changed'] as $f ) {
+			$this->report['files'][ $f['rel'] ] = $f['count'];
+		}
+		foreach ( $cells['failed'] as $f ) {
+			$this->note( 'failed', array( 'table' => $f['cell']['table'], 'column' => $f['cell']['col'], 'key' => $f['cell']['key'], 'reason' => $f['error'] ) );
+		}
+		foreach ( $texts['failed'] as $f ) {
+			$this->note( 'failed', array( 'file' => $f['file']['rel'], 'reason' => $f['error'] ) );
+		}
+		$this->report['snapshot_ids'] = array_merge( $this->report['snapshot_ids'], $cells['snapshot_ids'], $texts['snapshot_ids'] );
+		$this->cells                  = array();
+		$this->texts                  = array();
+		$this->pending                = 0;
+	}
+
+	private function hold( string $old, string $new ): void {
+		$this->pending += strlen( $old ) + strlen( $new );
+		if ( $this->pending > self::BATCH_BYTES ) {
+			$this->flush();
+		}
+	}
+
 	/**
-	 * Replace full filenames (not host prefixes). Basenames must be bounded so
-	 * `file.png` does not hit `file.png.webp` or `file-1.png`.
+	 * Replace file paths (not host prefixes). A path must be bounded so that `2026/02/file.png` does not
+	 * hit `2026/02/file.png.webp`, `2026/02/file-1.png` or the same path below another site of a multisite.
 	 *
-	 * @param array<string, string> $pairs old basename => new basename
+	 * @param array<string, string> $pairs old path => new path, relative to the uploads folder
 	 * @param array<int, string>    $extra_skip_options option_name values to leave untouched
-	 * @return array{tables: array<string, int>, rows: int, replacements: int, skipped: int, files: array<string, int>, elementor_cleared: bool}
+	 * @return array<string, mixed> tables, rows, replacements, skipped, files, failed, failed_list, snapshot_ids, elementor_cleared
 	 */
 	public function rewrite_filename_pairs( array $pairs, bool $dry_run, array $extra_skip_options = array(), bool $clear_elementor = false ): array {
-		uksort(
-			$pairs,
-			static function ( string $a, string $b ): int {
-				return strlen( $b ) <=> strlen( $a );
+		$all = array();
+		foreach ( $pairs as $from => $to ) {
+			foreach ( array( '/', '\\/', '%2F', '%2f' ) as $slash ) {
+				$all[ str_replace( '/', $slash, (string) $from ) ] = str_replace( '/', $slash, $to );
 			}
-		);
+		}
+		uksort( $all, static fn( string $a, string $b ): int => strlen( $b ) <=> strlen( $a ) );
+		$this->start( $dry_run, 'T1', $clear_elementor );
+		$cleared = false;
+		if ( array() === $all ) {
+			return $this->report + array( 'elementor_cleared' => $cleared );
+		}
 		$this->filename_tokens    = true;
 		$this->extra_skip_options = array_values( $extra_skip_options );
-		$db                       = array(
-			'tables'       => array(),
-			'rows'         => 0,
-			'replacements' => 0,
-			'skipped'      => 0,
-		);
-		$files                    = array();
-		$cleared                  = false;
 		try {
-			$db    = $this->walk_database( $pairs, $dry_run );
-			$files = $this->walk_files(
-				$pairs,
-				$dry_run,
-				array( WP_CONTENT_DIR . '/uploads/elementor/css' )
-			);
-			$cleared = false;
-			if ( ! $dry_run && $clear_elementor ) {
-				$cleared = $this->clear_elementor_cache();
-			}
+			$this->walk_database( $all );
+			$this->flush();
+			$cleared = ! $dry_run && $clear_elementor && $this->clear_elementor_cache();
+			$this->walk_files( $all, array( WP_CONTENT_DIR . '/uploads/elementor/css' ) );
+			$this->flush();
 		} finally {
 			$this->filename_tokens    = false;
 			$this->extra_skip_options = array();
 		}
-		return array(
-			'tables'            => $db['tables'],
-			'rows'              => $db['rows'],
-			'replacements'      => $db['replacements'],
-			'skipped'           => $db['skipped'],
-			'files'             => $files,
-			'elementor_cleared' => $cleared,
-		);
+		if ( ! $dry_run ) {
+			wp_cache_flush();
+		}
+		return $this->report + array( 'elementor_cleared' => $cleared );
 	}
 
 	public function register_routes(): void {
@@ -158,18 +230,22 @@ class Ovp_Module_Search_Replace extends Ovp_Module_Base {
 		}
 
 		$this->scope = $scope;
+		$this->start( $dry_run, 'T2', $clear_el );
+		$elementor_cleared = false;
 		try {
-			$db = $this->walk_database( $pairs, $dry_run );
+			$this->walk_database( $pairs );
+			$this->flush();
+			$elementor_cleared = ! $dry_run && $clear_el && $this->clear_elementor_cache();
+			if ( $include_files ) {
+				$this->walk_files( $pairs );
+			}
+			$this->flush();
 		} finally {
 			$this->scope = null;
 		}
-		$files = $include_files ? $this->walk_files( $pairs, $dry_run ) : array();
+		$r = $this->report;
 
-		$elementor_cleared = false;
 		if ( ! $dry_run ) {
-			if ( $clear_el ) {
-				$elementor_cleared = $this->clear_elementor_cache();
-			}
 			if ( function_exists( 'wp_cache_flush' ) ) {
 				wp_cache_flush();
 			}
@@ -181,11 +257,15 @@ class Ovp_Module_Search_Replace extends Ovp_Module_Base {
 				'replace_host'       => $replace_host,
 				'searches'           => $searches,
 				'variants'           => array_keys( $pairs ),
-				'tables'             => $db['tables'],
-				'rows_changed'       => $db['rows'],
-				'replacements'       => $db['replacements'],
-				'skipped_serialized' => $db['skipped'],
-				'files'              => $files,
+				'tables'             => $r['tables'],
+				'rows_changed'       => $r['rows'],
+				'replacements'       => $r['replacements'],
+				'skipped'            => $r['skipped'],
+				'skipped_list'       => $r['skipped_list'],
+				'failed'             => $r['failed'],
+				'failed_list'        => $r['failed_list'],
+				'files'              => $r['files'],
+				'snapshot_ids'       => $r['snapshot_ids'],
 				'elementor_cleared'  => $elementor_cleared,
 				'scope'              => $scope,
 			)
@@ -313,48 +393,19 @@ class Ovp_Module_Search_Replace extends Ovp_Module_Base {
 		return $pairs;
 	}
 
-	/**
-	 * @param array<string, string> $pairs
-	 * @return array{tables: array<string, int>, rows: int, replacements: int, skipped: int}
-	 */
-	private function walk_database( array $pairs, bool $dry_run ): array {
-		global $wpdb;
-
-		$schema = $this->text_columns();
-		$pks    = $this->primary_keys();
-		$tables = array();
-		$rows   = 0;
-		$reps   = 0;
-		$skip   = 0;
-
-		foreach ( $schema as $table => $columns ) {
-			if ( ! isset( $pks[ $table ] ) || array() === $pks[ $table ] ) {
-				continue;
-			}
+	/** @param array<string, string> $pairs */
+	private function walk_database( array $pairs ): void {
+		$pks = $this->primary_keys();
+		foreach ( $this->text_columns() as $table => $columns ) {
 			$probe = array();
 			if ( null === $this->scope_clause( $table, $probe ) ) {
 				continue;
 			}
-			$table_count = 0;
+			$keys = $pks[ $table ] ?? array();
 			foreach ( $columns as $column ) {
-				$result = $this->rewrite_column( $table, $column, $pks[ $table ], $pairs, $dry_run );
-				$table_count += $result['replacements'];
-				$rows        += $result['rows'];
-				$reps        += $result['replacements'];
-				$skip        += $result['skipped'];
-			}
-			if ( $table_count > 0 ) {
-				$tables[ $table ] = $table_count;
+				$this->rewrite_column( $table, $column, $keys, $pairs );
 			}
 		}
-
-		unset( $wpdb );
-		return array(
-			'tables'       => $tables,
-			'rows'         => $rows,
-			'replacements' => $reps,
-			'skipped'      => $skip,
-		);
 	}
 
 	/**
@@ -372,6 +423,7 @@ class Ovp_Module_Search_Replace extends Ovp_Module_Base {
 		$rows = $wpdb->get_results( $sql, ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL -- identifiers from INFORMATION_SCHEMA, values prepared.
 		$out  = array();
 		$prefix = (string) $wpdb->prefix;
+		$others = OVP_Db::foreign_prefixes();
 		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
 			$table = (string) ( $row['TABLE_NAME'] ?? '' );
 			$col   = (string) ( $row['COLUMN_NAME'] ?? '' );
@@ -380,6 +432,11 @@ class Ovp_Module_Search_Replace extends Ovp_Module_Base {
 			}
 			if ( '' === $prefix || ! str_starts_with( $table, $prefix ) ) {
 				continue;
+			}
+			foreach ( $others as $other ) {
+				if ( str_starts_with( strtolower( $table ), $other ) ) {
+					continue 2;
+				}
 			}
 			$out[ $table ][] = $col;
 		}
@@ -417,9 +474,8 @@ class Ovp_Module_Search_Replace extends Ovp_Module_Base {
 	/**
 	 * @param array<int, string>    $pk_cols
 	 * @param array<string, string> $pairs
-	 * @return array{rows: int, replacements: int, skipped: int}
 	 */
-	private function rewrite_column( string $table, string $column, array $pk_cols, array $pairs, bool $dry_run ): array {
+	private function rewrite_column( string $table, string $column, array $pk_cols, array $pairs ): void {
 		global $wpdb;
 
 		$likes = array();
@@ -429,8 +485,11 @@ class Ovp_Module_Search_Replace extends Ovp_Module_Base {
 			$args[]  = '%' . $wpdb->esc_like( $from ) . '%';
 		}
 		$select_cols = array_unique( array_merge( $pk_cols, array( $column ) ) );
+		$is_postmeta = 1 === preg_match( '/^(?:\d+_)?postmeta$/', substr( $table, strlen( (string) $wpdb->prefix ) ) );
 		if ( $wpdb->options === $table ) {
 			$select_cols[] = 'option_name';
+		} elseif ( $is_postmeta ) {
+			$select_cols[] = 'meta_key';
 		}
 		$quoted = array();
 		foreach ( $select_cols as $c ) {
@@ -447,46 +506,50 @@ class Ovp_Module_Search_Replace extends Ovp_Module_Base {
 		$sql  = 'SELECT ' . implode( ',', $quoted ) . ' FROM `' . $table . '` WHERE ' . $where_sql;
 		$rows = $wpdb->get_results( $wpdb->prepare( $sql, ...$args ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL -- table/column ident-checked; LIKE values prepared.
 
-		$changed = 0;
-		$reps    = 0;
-		$skip    = 0;
 		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
 			if ( $wpdb->options === $table ) {
 				$name = (string) ( $row['option_name'] ?? '' );
-				if ( str_starts_with( $name, self::SKIP_OPTION_PREFIX ) ) {
-					continue;
+				foreach ( self::SKIP_OPTION_PREFIXES as $own ) {
+					if ( str_starts_with( $name, $own ) ) {
+						continue 2;
+					}
 				}
 				if ( in_array( $name, $this->extra_skip_options, true ) ) {
 					continue;
 				}
 			}
-			$original = (string) ( $row[ $column ] ?? '' );
-			$count    = 0;
-			$skipped  = false;
-			$updated  = $this->replace_in_value( $original, $pairs, $count, $skipped );
-			if ( $skipped ) {
-				++$skip;
-			}
-			if ( $count < 1 || $updated === $original ) {
+			if ( $this->filename_tokens && $is_postmeta && in_array( $row['meta_key'] ?? '', self::ATTACHMENT_META, true ) ) {
 				continue;
 			}
-			++$changed;
-			$reps += $count;
-			if ( $dry_run ) {
+			if ( $this->clears_elementor && in_array( $row['meta_key'] ?? $row['option_name'] ?? '', self::ELEMENTOR_CACHE, true ) ) {
 				continue;
 			}
-			$where = array();
+			$original          = (string) ( $row[ $column ] ?? '' );
+			$count             = 0;
+			$skipped           = false;
+			$this->longer_host = false;
+			$updated           = $this->replace_in_value( $original, $pairs, $count, $skipped );
+			$key               = array();
 			foreach ( $pk_cols as $pk ) {
-				$where[ $pk ] = $row[ $pk ];
+				$key[ $pk ] = (string) $row[ $pk ];
 			}
-			$wpdb->update( $table, array( $column => $updated ), $where );
+			$place = array( 'table' => $table, 'column' => $column, 'key' => $key );
+			if ( $skipped ) {
+				$this->note( 'skipped', $place + array( 'reason' => 'serialized_object_or_damaged' ) );
+			} elseif ( $this->longer_host ) {
+				$this->note( 'skipped', $place + array( 'reason' => 'part_of_a_longer_host' ) );
+			}
+			if ( $skipped || $count < 1 || $updated === $original ) {
+				continue;
+			}
+			// Without a key the row cannot be addressed, and a changed key could not be rolled back.
+			if ( array() === $key || isset( $key[ $column ] ) ) {
+				$this->note( 'skipped', $place + array( 'reason' => array() === $key ? 'table_without_primary_key' : 'primary_key_column' ) );
+				continue;
+			}
+			$this->cells[] = array( 'table' => $table, 'key' => $key, 'col' => $column, 'old' => $original, 'new' => (string) $updated, 'count' => $count );
+			$this->hold( $original, (string) $updated );
 		}
-
-		return array(
-			'rows'         => $changed,
-			'replacements' => $reps,
-			'skipped'      => $skip,
-		);
 	}
 
 	/**
@@ -547,20 +610,20 @@ class Ovp_Module_Search_Replace extends Ovp_Module_Base {
 	}
 
 	/**
-	 * Replace URL prefixes only when the host ends at a delimiter so
-	 * `https://example` cannot smash `https://example.com`.
+	 * Replace URL prefixes only when the host ends there, so `https://example` cannot smash
+	 * `https://example.com`. Every character that cannot be part of a host name ends it, and so does the
+	 * full stop at the end of a sentence.
 	 *
 	 * @param array<string, string> $pairs
 	 */
 	private function replace_delimited( string $value, array $pairs, int &$count ): string {
-		$delims = array( '/', ':', '?', '#', '"', "'", '\\' );
 		foreach ( $pairs as $from => $to ) {
 			$offset = 0;
-			while ( false !== ( $pos = strpos( $value, $from, $offset ) ) ) {
-				$end  = $pos + strlen( $from );
-				$next = $end < strlen( $value ) ? $value[ $end ] : '';
-				if ( '' !== $next && ! in_array( $next, $delims, true ) ) {
-					$offset = $end;
+			while ( false !== ( $pos = stripos( $value, $from, $offset ) ) ) {
+				$end = $pos + strlen( $from );
+				if ( 1 === preg_match( '/\G(?:[A-Za-z0-9-]|\.[A-Za-z0-9])/', $value, $m, 0, $end ) ) {
+					$this->longer_host = true;
+					$offset            = $end;
 					continue;
 				}
 				$value = substr_replace( $value, $to, $pos, strlen( $from ) );
@@ -572,8 +635,8 @@ class Ovp_Module_Search_Replace extends Ovp_Module_Base {
 	}
 
 	/**
-	 * Full-basename swap. A following `.` / `-` / `_` keeps `file.png.webp` and
-	 * `file-1.png` intact when the pair is only `file.png`.
+	 * Whole-path swap. A following `.` / `-` / `_` keeps `2026/02/file.png.webp` and
+	 * `2026/02/file-1.png` intact when the pair is only `2026/02/file.png`.
 	 *
 	 * @param array<string, string> $pairs
 	 */
@@ -607,32 +670,39 @@ class Ovp_Module_Search_Replace extends Ovp_Module_Base {
 	}
 
 	/**
-	 * True when the basename is not glued to a longer filename.
-	 * `%2Fname.png` counts as a boundary even though the previous char is `F`.
+	 * True when the path starts here: not glued to a longer name, and not below the uploads folder
+	 * of another site (`uploads/sites/3/2026/02/name.png`).
+	 * `%2F2026%2F02%2Fname.png` counts as a boundary even though the previous char is `F`.
 	 */
 	private function filename_boundary_before( string $value, int $pos ): bool {
 		if ( $pos <= 0 ) {
 			return true;
 		}
-		$prev = $value[ $pos - 1 ];
-		if ( ! $this->is_filename_char( $prev ) ) {
-			return true;
+		$before = substr( $value, max( 0, $pos - 40 ), min( 40, $pos ) );
+		if ( 1 === preg_match( '#(?:/|%2F)sites(?:\\\\?/|%2F)(\d+)(?:\\\\?/|%2F)$#i', $before, $m ) ) {
+			return is_multisite() && ! is_main_site() && get_current_blog_id() === (int) $m[1];
 		}
-		return $pos >= 3 && '%2F' === substr( $value, $pos - 3, 3 );
+		return ! $this->is_filename_char( $value[ $pos - 1 ] ) || 0 === strcasecmp( '%2F', substr( $before, -3 ) );
 	}
 
 	/**
 	 * @param array<string, string>   $pairs
 	 * @param array<int, string>|null $roots
-	 * @return array<string, int>
 	 */
-	private function walk_files( array $pairs, bool $dry_run, ?array $roots = null ): array {
+	private function walk_files( array $pairs, ?array $roots = null ): void {
 		$roots = $roots ?? array(
 			WP_CONTENT_DIR . '/uploads',
 			WP_CONTENT_DIR . '/themes',
 			WP_CONTENT_DIR . '/plugins',
 		);
-		$out   = array();
+		// Backups and staged files of this plugin, and the plugin itself.
+		$private = array( (string) realpath( OVP_FLEET_DIR ) );
+		foreach ( Ovp_Migrate_Util::PRIVATE_DIRS as $dir ) {
+			$private[] = (string) realpath( WP_CONTENT_DIR . '/' . $dir );
+		}
+		$store     = OVP_Upload::base_dir();
+		$private[] = is_string( $store ) ? $store : '';
+		$private   = array_filter( $private );
 		foreach ( $roots as $root ) {
 			if ( ! is_dir( $root ) ) {
 				continue;
@@ -654,35 +724,84 @@ class Ovp_Module_Search_Replace extends Ovp_Module_Base {
 				if ( str_contains( str_replace( '\\', '/', $path ), '/wp-mcp-bridge/' ) ) {
 					continue;
 				}
-				if ( str_contains( $path, '/vendor/' ) || str_contains( $path, '/node_modules/' ) ) {
-					continue;
+				foreach ( $private as $dir ) {
+					if ( Ovp_Net::path_inside( $path, $dir ) ) {
+						continue 2;
+					}
 				}
 				$ext = strtolower( (string) $file->getExtension() );
 				if ( ! in_array( $ext, self::FILE_EXTS, true ) ) {
 					continue;
 				}
 				$size = (int) $file->getSize();
-				if ( $size < 1 || $size > self::FILE_CAP ) {
+				if ( $size < 1 ) {
 					continue;
 				}
-				$bytes = file_get_contents( $path );
-				if ( ! is_string( $bytes ) || str_contains( $bytes, "\0" ) ) {
+				$rel    = ltrim( str_replace( $content_root, '', $path ), '/\\' );
+				$bytes  = '';
+				$reason = null;
+				if ( str_contains( $path, '/vendor/' ) || str_contains( $path, '/node_modules/' ) ) {
+					$reason = 'vendor_folder';
+				} elseif ( $size > self::FILE_CAP ) {
+					$reason = 'file_over_2_mb';
+				} else {
+					$bytes = @file_get_contents( $path );
+					if ( ! is_string( $bytes ) ) {
+						$reason = 'unreadable';
+					} elseif ( str_contains( $bytes, "\0" ) ) {
+						$reason = 'binary_content';
+					}
+				}
+				if ( null !== $reason ) {
+					if ( $this->file_has_match( $path, $pairs ) ) {
+						$this->note( 'skipped', array( 'file' => $rel, 'reason' => $reason ) );
+					}
 					continue;
 				}
-				$count   = 0;
-				$skipped = false;
-				$updated = $this->replace_in_value( $bytes, $pairs, $count, $skipped );
+				$count             = 0;
+				$skipped           = false;
+				$this->longer_host = false;
+				$updated           = $this->replace_in_value( $bytes, $pairs, $count, $skipped );
+				if ( $skipped || $this->longer_host ) {
+					$this->note( 'skipped', array( 'file' => $rel, 'reason' => $skipped ? 'serialized_object_or_damaged' : 'part_of_a_longer_host' ) );
+				}
 				if ( $skipped || $count < 1 || ! is_string( $updated ) || $updated === $bytes ) {
 					continue;
 				}
-				$rel         = ltrim( str_replace( WP_CONTENT_DIR, '', $path ), '/\\' );
-				$out[ $rel ] = $count;
-				if ( ! $dry_run ) {
-					file_put_contents( $path, $updated );
-				}
+				$this->texts[] = array( 'path' => $path, 'rel' => $rel, 'old' => $bytes, 'new' => $updated, 'count' => $count );
+				$this->hold( $bytes, $updated );
 			}
 		}
-		return $out;
+	}
+
+	/**
+	 * Whether a file that is not rewritten holds something to replace. Read in parts, because it can be large.
+	 * A file that cannot be read counts as a match: nobody knows what it holds.
+	 *
+	 * @param array<string, string> $pairs
+	 */
+	private function file_has_match( string $path, array $pairs ): bool {
+		$fh = @fopen( $path, 'rb' );
+		if ( false === $fh ) {
+			return true;
+		}
+		$count = 0;
+		$part  = '';
+		while ( 0 === $count && ! feof( $fh ) ) {
+			$more = fread( $fh, 1048576 );
+			if ( false === $more ) {
+				$count = 1;
+				break;
+			}
+			$part = substr( $part, -1024 ) . $more; // A match can lie across two parts.
+			if ( $this->filename_tokens ) {
+				$this->replace_filename_token( $part, $pairs, $count );
+			} else {
+				$this->replace_delimited( $part, $pairs, $count );
+			}
+		}
+		fclose( $fh );
+		return $count > 0;
 	}
 
 	private function clear_elementor_cache(): bool {

@@ -38,12 +38,13 @@ final class Ovp_Tiers {
 	public const TOOLS = array(
 		// T0 read.
 		'site_info' => 0, 'plugins_list' => 0, 'themes_list' => 0, 'content_get' => 0, 'content_list' => 0,
-		'media_list' => 0, 'meta_get' => 0, 'meta_keys' => 0, 'db_select' => 0, 'logs_php' => 0,
+		'media_list' => 0, 'meta_get' => 0, 'meta_keys' => 0, 'db_select' => 0,
 		'updates_status' => 0, 'inventory' => 0, 'heartbeat' => 0,
 		// T1 safe content writes (two-call confirm).
 		'content_create' => 1, 'content_update' => 1, 'content_delete' => 1, 'media_upload' => 1,
 		'media_rename' => 1, 'media_delete' => 1, 'meta_set' => 1, 'meta_commit' => 1, 'meta_rollback' => 1,
 		'apply_elementor' => 1, 'apply_gutenberg' => 1, 'apply_wpbakery' => 1, 'seo_set' => 1,
+		'logs_php' => 1, // A read (GET, so no confirm), but log lines can hold client data and paths.
 		// T2 structural.
 		'options_set' => 2, 'plugin_deactivate' => 2,
 		'plugin_delete' => 2, 'theme_delete' => 2,
@@ -52,6 +53,7 @@ final class Ovp_Tiers {
 		// T3 raw.
 		'db_exec' => 3, 'files_write' => 3, 'files_delete' => 3, 'apply_sql' => 3, 'apply_wxr' => 3,
 		'magic_login' => 3, 'oob' => 3, 'set_cap' => 3, 'self_update' => 3, 'self_rollback' => 3,
+		'site_restore' => 3, 'updates_apply' => 3,
 		// Installing/activating uploaded code runs arbitrary PHP in the web request: T3 (UM-3).
 		'plugin_install' => 3, 'plugin_activate' => 3, 'theme_install' => 3, 'theme_activate' => 3,
 		'zip_upload' => 3, 'upload_begin' => 3, 'upload_chunk' => 3, 'upload_finalize' => 3,
@@ -115,7 +117,7 @@ final class Ovp_Tiers {
 
 	/* ---------- cap state ---------- */
 
-	/** @return array{cap:int,god_until:int,raise:bool,ceiling:int} */
+	/** @return array{cap:int,god_until:int,raise:bool,ceiling:int,lowered_by:string} lowered_by: 'owner' while a cap chosen in wp-admin binds the master, else '' */
 	public static function cap_state(): array {
 		$v     = get_option( self::CAP_OPTION, array() );
 		$v     = is_array( $v ) ? $v : array();
@@ -130,6 +132,7 @@ final class Ovp_Tiers {
 			'god_until' => (int) ( $v['god_until'] ?? 0 ),
 			'raise'     => $raise,
 			'ceiling'   => max( $cap, $ceiling ),
+			'lowered_by' => 'owner' === ( $v['lowered_by'] ?? '' ) ? 'owner' : '',
 		);
 	}
 
@@ -154,7 +157,7 @@ final class Ovp_Tiers {
 	 */
 	public static function grant_at_pairing( ?int $tier ): void {
 		$t = null === $tier ? self::DEFAULT_CAP : max( 0, min( self::max_cap(), $tier ) );
-		self::save_cap( array( 'cap' => $t, 'god_until' => 0, 'raise' => null !== $tier, 'ceiling' => $t ) );
+		self::save_cap( array( 'cap' => $t, 'god_until' => 0, 'raise' => null !== $tier, 'ceiling' => $t, 'lowered_by' => '' ) );
 	}
 
 	/** Human-readable meaning of a tier for the consent screen and the settings page. */
@@ -167,7 +170,7 @@ final class Ovp_Tiers {
 		};
 	}
 
-	/** @param array{cap:int,god_until:int,raise:bool,ceiling:int} $s */
+	/** @param array{cap:int,god_until:int,raise:bool,ceiling:int,lowered_by:string} $s */
 	private static function save_cap( array $s ): void {
 		update_option( self::CAP_OPTION, $s, false );
 	}
@@ -200,9 +203,12 @@ final class Ovp_Tiers {
 		$s = self::cap_state();
 		// The human's last word wins, whatever the master did in between: every wp-admin set makes the cap
 		// the ceiling, so the master cannot raise above what a person last chose (it can still lower and
-		// come back up to it).
-		$s['ceiling'] = $cap;
-		$s['cap']     = $cap;
+		// come back up to it). lowered_by makes that hold against human_override too, and an open god
+		// window ends: it would lift the cap the person just set.
+		$s['ceiling']    = $cap;
+		$s['cap']        = $cap;
+		$s['god_until']  = 0;
+		$s['lowered_by'] = $cap < self::max_cap() ? 'owner' : '';
 		self::save_cap( $s );
 		return true;
 	}
@@ -233,10 +239,12 @@ final class Ovp_Tiers {
 	 *    at pairing; or
 	 *  - `$human_override`: the master states that a T3 token, human_requested and its two-call confirm all passed
 	 *    (T3 is god mode, no limit). It lifts both the `raise` flag and the ceiling, up to the build maximum, and the
-	 *    ceiling follows the new cap. It is honoured only together with a T3 signature.
+	 *    ceiling follows the new cap. It is honoured only together with a T3 signature, and never once the site owner has
+	 *    set the cap in wp-admin: that choice is final until the owner changes it there or the site is paired again.
+	 * Returns true, false (refused) or 'owner_locked' (refused because of the owner's choice): compare with ===.
 	 * There is no default for $signed_tier: the caller passes Ovp_Auth::signed_tier() so a forgotten argument cannot grant a raise.
 	 */
-	public static function remote_set_cap( int $new, int $signed_tier, bool $human_override = false ): bool {
+	public static function remote_set_cap( int $new, int $signed_tier, bool $human_override = false ): bool|string {
 		$s = self::cap_state();
 		if ( $new < 0 || $new > self::max_cap() ) {
 			return false;
@@ -248,6 +256,9 @@ final class Ovp_Tiers {
 			$within = $s['raise'] && $new <= $s['ceiling'];
 			if ( ! $within && ! $human_override ) {
 				return false;
+			}
+			if ( ! $within && 'owner' === $s['lowered_by'] ) {
+				return 'owner_locked'; // Only an override gets here; without one the plain refusal above applies.
 			}
 			if ( $human_override ) {
 				$s['ceiling'] = max( $s['ceiling'], $new );

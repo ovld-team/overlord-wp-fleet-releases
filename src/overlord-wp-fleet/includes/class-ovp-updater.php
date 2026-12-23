@@ -34,6 +34,7 @@ final class Ovp_Updater {
 	/** Twice-daily plugin-owned update tick (2.0.10). */
 	public const TICK_HOOK      = 'ovp_self_update_tick';
 	public const OPT_TICK       = 'ovp_self_update_tick';
+	public const OPT_SKIP       = 'ovp_skip_version'; // Written by Ovp_Self_Update on a rollback.
 	public const TICK_MIN_GAP   = 6 * 3600;
 	public const TICK_MAX_FAILS = 3;
 	public const TICK_PAUSE     = 24 * 3600;
@@ -117,6 +118,10 @@ final class Ovp_Updater {
 		}
 		$idx  = $o['index'];
 		$want = (string) $idx['version'];
+		if ( self::refused( $want ) ) {
+			return 'skipped';
+		}
+		delete_option( self::OPT_SKIP ); // A newer version is on offer.
 		$disk = Ovp_Self_Update::disk_version();
 		if ( '' !== $disk && version_compare( $disk, $want, '>=' ) ) {
 			return 'pending_reload'; // Already on disk; the next request runs it.
@@ -138,6 +143,15 @@ final class Ovp_Updater {
 		}
 		self::save_tick_state( $st );
 		return 'failed';
+	}
+
+	/** True for an offer up to the version the last rollback put away. A manual or requested update does not ask this. */
+	private static function refused( string $version ): bool {
+		if ( class_exists( 'Ovp_Self_Update' ) ) {
+			Ovp_Self_Update::state(); // The load guard leaves its verdict in a file; this turns it into OPT_SKIP.
+		}
+		$skip = (string) get_option( self::OPT_SKIP, '' );
+		return '' !== $skip && version_compare( $version, $skip, '<=' );
 	}
 
 	/* ------------------------------------------------------------------ identity */
@@ -603,7 +617,8 @@ final class Ovp_Updater {
 		}
 		// True only for the verified, newer, requirement-satisfying signed release that is on offer.
 		$o = self::current_offer();
-		return null !== $o && isset( $item->new_version ) && (string) $item->new_version === (string) $o['index']['version'];
+		return null !== $o && isset( $item->new_version ) && (string) $item->new_version === (string) $o['index']['version']
+			&& ! self::refused( (string) $item->new_version );
 	}
 
 	/**

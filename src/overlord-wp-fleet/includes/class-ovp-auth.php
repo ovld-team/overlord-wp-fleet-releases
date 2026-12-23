@@ -9,7 +9,7 @@
  *
  * Service account: WordPress core code paths (wp_insert_post, upgraders, ...) check
  * current_user_can(). After a request is cryptographically verified AND tier-authorised
- * we impersonate a hidden administrator for the rest of that request only.
+ * we impersonate the service administrator for the rest of that request only.
  *
  * @package Overlord_WP_Fleet
  * @license GPL-2.0-or-later
@@ -70,14 +70,17 @@ final class Ovp_Auth {
 		array( '#^users(/.*)?$#', 2, 2 ),
 		array( '#^cron/run$#', 2, 2 ),
 		array( '#^cron$#', 0, 2 ),
-		array( '#^debug/php-logs$#', 0, 0 ),
+		array( '#^debug/php-logs$#', 1, 1 ),
 		array( '#^debug/fatals$#', 3, 3 ), // Installs/removes the fatal-error drop-in (code that runs on every fatal).
 		array( '#^search-replace$#', 2, 2 ),
 		array( '#^(sync/options|elementor/regen|cache/purge|yoast/reindex|yoast/index|yoast/option|yoast/redirects)$#', 0, 2 ),
 		array( '#^yoast/(post|term)/\d+$#', 0, 1 ),
 		array( '#^yoast/#', 0, 0 ),
+		array( '#^updates/apply$#', 3, 3 ), // Installs code.
 		array( '#^backup/plan$#', 0, 0 ),
 		array( '#^backup/(sql|files)$#', 3, 3 ),
+		array( '#^restore/check$#', 0, 0 ), // Table names and row counts, like db/tables.
+		array( '#^restore/(load|verify|commit|abort)$#', 3, 3 ),
 		array( '#^site/clone/(plan|sql|files)$#', 3, 3 ),
 		// 2.1.0: mail (SMTP, templates), Gutenberg helpers, free security tools, agent connect helper.
 		array( '#^agent/connect$#', 0, 0 ),
@@ -126,6 +129,11 @@ final class Ovp_Auth {
 		'POST auth/magic-login',
 		'POST backup/sql',
 		'POST backup/files',
+		'POST restore/load',
+		'POST restore/verify',
+		'POST restore/commit',
+		'POST restore/abort',
+		'POST updates/apply',
 		'GET site/clone/plan',
 		'GET site/clone/sql',
 		'GET site/clone/files',
@@ -599,9 +607,14 @@ final class Ovp_Auth {
 		}
 	}
 
+	/** A domain that cannot receive mail (RFC 2606), so nobody can read a password reset for this account. */
+	private const SERVICE_EMAIL = 'mcp-bridge-service@overlord-wp-fleet.invalid';
+
+	private const SERVICE_NAME = 'Overlord WP Fleet (service account)';
+
 	/**
-	 * Hidden internal administrator used only for capability-check impersonation during
-	 * authenticated REST requests. Excluded from Users lists via pre_user_query.
+	 * Internal administrator used only for capability-check impersonation during authenticated REST
+	 * requests. It is listed like every other user, and refuse_service_login() keeps everyone out of it.
 	 */
 	public static function get_or_create_service_account(): int {
 		$existing = get_user_by( 'login', OVP_FLEET_SERVICE_USER_LOGIN );
@@ -613,8 +626,8 @@ final class Ovp_Auth {
 			array(
 				'user_login'   => OVP_FLEET_SERVICE_USER_LOGIN,
 				'user_pass'    => wp_generate_password( 64, true, true ),
-				'user_email'   => 'mcp-bridge-service@' . self::site_email_domain(),
-				'display_name' => 'Overlord WP Fleet (service account)',
+				'user_email'   => self::SERVICE_EMAIL,
+				'display_name' => self::SERVICE_NAME,
 				'role'         => 'administrator',
 			)
 		);
@@ -624,13 +637,47 @@ final class Ovp_Auth {
 		}
 
 		update_user_meta( $user_id, OVP_FLEET_SERVICE_USER_META, 1 );
-		update_user_meta( $user_id, 'mcp_bridge_hidden', 1 );
 
 		return (int) $user_id;
 	}
 
-	private static function site_email_domain(): string {
-		$host = wp_parse_url( home_url(), PHP_URL_HOST );
-		return is_string( $host ) && '' !== $host ? $host : 'example.invalid';
+	/** Accounts of older versions have an address on the domain of the site, which somebody can read. */
+	public static function refresh_service_account(): void {
+		$user = get_user_by( 'login', OVP_FLEET_SERVICE_USER_LOGIN );
+		if ( ! $user instanceof WP_User || OVP_FLEET_SERVICE_USER_LOGIN !== $user->user_login ) {
+			return;
+		}
+		delete_user_meta( $user->ID, 'mcp_bridge_hidden' );
+		$change = array();
+		if ( self::SERVICE_EMAIL !== $user->user_email ) {
+			$change['user_email'] = self::SERVICE_EMAIL;
+		}
+		// The name is public on content of this account: one that the site owner chose stays.
+		if ( '' === $user->display_name || $user->user_login === $user->display_name || 0 === stripos( $user->display_name, 'mcp' ) ) {
+			$change['display_name'] = self::SERVICE_NAME;
+		}
+		if ( array() === $change ) {
+			return;
+		}
+		add_filter( 'send_email_change_email', '__return_false' ); // No mail to the old address.
+		wp_update_user( array( 'ID' => $user->ID ) + $change );
+		remove_filter( 'send_email_change_email', '__return_false' );
+	}
+
+	private static function is_service_user( mixed $user ): bool {
+		$user = is_numeric( $user ) ? get_userdata( (int) $user ) : $user;
+		return $user instanceof WP_User && OVP_FLEET_SERVICE_USER_LOGIN === $user->user_login;
+	}
+
+	/** Filter authenticate, after every check of core: nobody logs in as the service account. */
+	public static function refuse_service_login( mixed $user ): mixed {
+		return self::is_service_user( $user )
+			? new WP_Error( 'ovp_service_account', __( 'This account is used by the Overlord WP Fleet plugin and cannot log in.', 'overlord-wp-fleet' ) )
+			: $user;
+	}
+
+	/** Filters allow_password_reset and wp_is_application_passwords_available_for_user. */
+	public static function refuse_service_credentials( mixed $allowed, mixed $user ): mixed {
+		return self::is_service_user( $user ) ? false : $allowed;
 	}
 }

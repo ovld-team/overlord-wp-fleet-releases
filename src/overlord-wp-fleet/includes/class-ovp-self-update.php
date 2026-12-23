@@ -27,6 +27,8 @@ final class Ovp_Self_Update {
 
 	public const OPT_STATE = 'ovp_self_update_state';
 	public const OPT_CHECK = 'ovp_selfcheck';
+	/** Highest version a rollback put away. Unattended updates (Ovp_Updater) skip every offer up to it. */
+	public const OPT_SKIP  = 'ovp_skip_version';
 	public const HEADER    = 'X-OVP-Selfcheck';
 	public const SLUG      = 'overlord-wp-fleet';
 	public const KEEP      = 2;
@@ -102,6 +104,14 @@ final class Ovp_Self_Update {
 			),
 			false
 		);
+		self::refuse( (string) ( $d['to'] ?? '' ), (string) ( $d['backup_version'] ?? '' ) );
+	}
+
+	/** After a rollback from $bad to $kept: remember $bad, so no unattended update brings it back. */
+	private static function refuse( string $bad, string $kept ): void {
+		if ( '' !== $bad && version_compare( $bad, $kept, '>' ) ) {
+			update_option( self::OPT_SKIP, $bad, false );
+		}
 	}
 
 	/** @param array<string,mixed> $extra */
@@ -502,11 +512,16 @@ OVPGUARD;
 		if ( ! is_dir( $src ) ) {
 			return new WP_Error( 'ovp_update_backup_failed', 'Current plugin folder not found; nothing was changed.' );
 		}
+		self::$run = null;
+		$problem   = self::loopback_problem();
+		if ( '' !== $problem ) {
+			self::set_state( 'failed', array( 'from' => (string) OVP_FLEET_VERSION, 'to' => '', 'reason' => 'loopback_unavailable: ' . $problem ) );
+			return new WP_Error( 'loopback_unavailable', 'This site cannot reach itself over HTTP (' . $problem . '), so a new version could not be checked. Nothing was changed.' );
+		}
 		$root = OVP_Upload::sub_dir( 'self-update/prev' );
 		if ( $root instanceof WP_Error ) {
 			return new WP_Error( 'ovp_update_backup_failed', 'Backup folder unavailable; nothing was changed.' );
 		}
-		self::$run = null;
 		$ver  = (string) OVP_FLEET_VERSION;
 		$name = $ver . '-' . gmdate( 'YmdHis' );
 		$dir  = $root . '/' . $name;
@@ -611,6 +626,9 @@ OVPGUARD;
 		$p = self::probe( $to );
 		if ( $p['ok'] ) {
 			self::set_state( 'ok', array( 'to' => $to ) );
+			if ( version_compare( $to, (string) get_option( self::OPT_SKIP, '' ), '>=' ) ) {
+				delete_option( self::OPT_SKIP ); // Someone installed the refused version again, or a newer one, and it answers.
+			}
 			self::remove_guard();
 			return;
 		}
@@ -671,6 +689,27 @@ OVPGUARD;
 	}
 
 	/* ------------------------------------------------------------------ probe */
+
+	/** Run the check of the new copy against the running one: if that already fails, the new version is not to blame. */
+	private static function loopback_problem(): string {
+		if ( ! self::plugin_active() ) {
+			return ''; // Then the new copy is not probed either.
+		}
+		// The bulk upgrader has the site in maintenance mode here, which answers 503. The plugin is still untouched.
+		$file   = ABSPATH . '.maintenance';
+		$hidden = is_file( $file );
+		if ( $hidden && ! @rename( $file, $file . '-ovp' ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors
+			return '';
+		}
+		try {
+			$p = self::probe( (string) OVP_FLEET_VERSION );
+		} finally {
+			if ( $hidden ) {
+				@rename( $file . '-ovp', $file ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
+			}
+		}
+		return $p['ok'] ? '' : $p['detail'];
+	}
 
 	/** @return array{ok:bool,detail:string} */
 	public static function probe( string $expected ): array {
@@ -808,7 +847,8 @@ OVPGUARD;
 			self::set_state( 'rollback_failed', array( 'reason' => $reason . '; could not copy the backup' ) );
 			return array( 'ok' => false, 'reason' => 'copy_failed', 'version' => $b['version'] );
 		}
-		$sw = OVP_Upload::swap_dir( $tmp . '/' . self::SLUG, self::plugin_dir(), 'plugin', self::SLUG );
+		$bad = self::disk_version();
+		$sw  = OVP_Upload::swap_dir( $tmp . '/' . self::SLUG, self::plugin_dir(), 'plugin', self::SLUG );
 		OVP_Upload::rrmdir( $tmp );
 		if ( $sw instanceof WP_Error ) {
 			if ( self::already_restored( $b ) ) {
@@ -819,6 +859,8 @@ OVPGUARD;
 		}
 		OVP_Upload::opcache_invalidate_dir( self::plugin_dir() );
 		self::set_state( 'rolled_back', array( 'reason' => $reason, 'backup' => $b['version'] ) );
+		// The files can be unreadable, or already be the backup when the guard was faster: then the state knows the target.
+		self::refuse( '' === $bad || $bad === $b['version'] ? (string) ( self::state()['to'] ?? '' ) : $bad, $b['version'] );
 		self::remove_guard();
 		return array( 'ok' => true, 'reason' => $reason, 'version' => $b['version'] );
 	}
@@ -841,6 +883,7 @@ OVPGUARD;
 	private static function finish_already_restored( string $reason, array $b ): array {
 		OVP_Upload::opcache_invalidate_dir( self::plugin_dir() );
 		self::set_state( 'rolled_back', array( 'reason' => $reason . '; already restored by the guard', 'backup' => $b['version'] ) );
+		self::refuse( (string) ( self::state()['to'] ?? '' ), $b['version'] );
 		self::remove_guard();
 		return array( 'ok' => true, 'reason' => $reason, 'version' => $b['version'] );
 	}
@@ -1010,6 +1053,7 @@ OVPGUARD;
 			'at'                => (int) ( $st['at'] ?? 0 ),
 			'reason'            => (string) ( $st['reason'] ?? '' ),
 			'backup_version'    => null === $bk ? '' : $bk['version'],
+			'skip_version'      => (string) get_option( self::OPT_SKIP, '' ),
 			'auto_update'       => class_exists( 'Ovp_Updater' ) && Ovp_Updater::auto_enabled(),
 			'file_mods_allowed' => $fs['file_mods'],
 			'fs_direct'         => $fs['fs_direct'],

@@ -36,7 +36,11 @@ class Ovp_Module_Plugins_Themes extends Ovp_Module_Base {
 		'themes_delete'           => 'T2',
 		'themes_upload_begin'     => 'T3',
 		'themes_upload_finalize'  => 'T3',
+		'updates_apply'           => 'T3',
 	);
+
+	/** apply_update() checks at most this many sites of a network: each one costs up to four requests. */
+	private const PROBE_SITES = 3;
 
 	/** Fail-closed tier gate (central gate lives in OVP_Tiers; this is defense in depth). */
 	private function gate( WP_REST_Request $request, string $need = 'T2' ): ?WP_Error {
@@ -86,6 +90,7 @@ class Ovp_Module_Plugins_Themes extends Ovp_Module_Base {
 		$this->route( 'POST', 'themes/install', array( $this, 'install_theme' ) );
 		$this->route( 'POST', 'themes/activate', array( $this, 'activate_theme' ) );
 		$this->route( 'POST', 'themes/delete', array( $this, 'delete_theme' ) );
+		$this->route( 'POST', 'updates/apply', array( $this, 'apply_update' ) );
 		$this->route(
 			'GET',
 			'themes/export',
@@ -152,9 +157,10 @@ class Ovp_Module_Plugins_Themes extends Ovp_Module_Base {
 	 * Download through the SSRF-pinned fetcher, then run the same validated pipeline as
 	 * an upload (zip-slip/ratio/symlink checks, PHP lint, staged swap with backup).
 	 *
+	 * @param string|null $only_slug refuse a ZIP whose folder has another name (an update of that folder)
 	 * @return array<string, mixed>|WP_Error
 	 */
-	private function install_from_url( string $zip_url, string $type, string $root ): array|WP_Error {
+	private function install_from_url( string $zip_url, string $type, string $root, ?string $only_slug = null ): array|WP_Error {
 		if ( '' === $zip_url ) {
 			return $this->error( 'mcp_bridge_invalid_payload', 'Provide "zip_url".', 400 );
 		}
@@ -178,7 +184,7 @@ class Ovp_Module_Plugins_Themes extends Ovp_Module_Base {
 				return $base;
 			}
 			$work = $base . '/u-' . bin2hex( random_bytes( 8 ) );
-			$res  = OVP_Upload::install_zip_file( $tmp, $work, $type, $root, $this->god() && 'plugin' === $type );
+			$res  = OVP_Upload::install_zip_file( $tmp, $work, $type, $root, $this->god() && 'plugin' === $type, $only_slug );
 			OVP_Upload::rrmdir( $work );
 			return $res;
 		} finally {
@@ -234,32 +240,6 @@ class Ovp_Module_Plugins_Themes extends Ovp_Module_Base {
 			array( 'Ovp_Fatal', 'fatal_since' )
 		);
 		return array_merge( array( 'error_file' => '', 'error_line' => 0, 'error_msg' => '', 'probe' => $probe_state ), $res );
-	}
-
-	/**
-	 * Loopback health check of the front page and the plugin REST namespace. A transport
-	 * error (loopback blocked) is inconclusive, not a failure.
-	 *
-	 * @param-out string $state
-	 * @return array<string, mixed>|null error info when unhealthy
-	 */
-	private function health_probe( string &$state ): ?array {
-		$urls = array( home_url( '/' ), rest_url( ( defined( 'OVP_FLEET_REST_NAMESPACE' ) ? (string) OVP_FLEET_REST_NAMESPACE : 'ovp/v1' ) . '/site-info' ) );
-		$ok   = 0;
-		foreach ( $urls as $u ) {
-			$r = wp_remote_get( $u, array( 'timeout' => 10, 'redirection' => 0, 'sslverify' => true, 'headers' => array( 'Cache-Control' => 'no-cache' ), 'user-agent' => 'ovp-health-probe' ) );
-			if ( is_wp_error( $r ) ) {
-				continue;
-			}
-			++$ok;
-			$code = (int) wp_remote_retrieve_response_code( $r );
-			if ( $code >= 500 ) {
-				$state = 'failed';
-				return array( 'error_msg' => 'Health probe got HTTP ' . $code . ' from ' . wp_parse_url( $u, PHP_URL_PATH ), 'error_file' => '', 'error_line' => 0 );
-			}
-		}
-		$state = $ok > 0 ? 'ok' : 'inconclusive';
-		return null;
 	}
 
 	public function activate_plugin( WP_REST_Request $request ): WP_REST_Response|WP_Error {
@@ -438,14 +418,28 @@ class Ovp_Module_Plugins_Themes extends Ovp_Module_Base {
 		if ( $this->is_legacy_plugin( $plugin ) || $this->has_text_domain( $plugin, 'wp-mcp-bridge' ) ) {
 			return $this->error( 'ovp_legacy_delete_unsafe', 'Deleting the legacy wp-mcp-bridge plugin through plugins/delete would run its uninstall.php, which deletes the mcp_bridge_service user and all content it authored. Use fleet_site_migrate_finalize {deleteLegacyFiles:true} (route fleet/legacy-retire), which removes the files without running uninstall.php.', 409 );
 		}
+		$seg    = explode( '/', $plugin )[0];
+		$backup = $this->copy_before_delete( WP_PLUGIN_DIR . '/' . $seg, 'plugins/' . $seg );
+		if ( $backup instanceof WP_Error ) {
+			return $backup;
+		}
 		deactivate_plugins( $plugin );
 		$result = delete_plugins( array( $plugin ) );
 
-		if ( is_wp_error( $result ) ) {
-			return $this->error( 'mcp_bridge_delete_failed', $result->get_error_message(), 400 );
+		if ( true !== $result ) {
+			return $this->error( 'mcp_bridge_delete_failed', is_wp_error( $result ) ? $result->get_error_message() : 'WordPress could not delete the plugin files.', 400 );
 		}
 
-		return $this->success( array( 'deleted' => $plugin ) );
+		return $this->success( array( 'deleted' => $plugin, 'backup' => $backup ) );
+	}
+
+	/** Id of a copy in the private store; null for an empty folder, which holds nothing to lose. */
+	private function copy_before_delete( string $path, string $rel ): string|null|WP_Error {
+		if ( is_dir( $path ) && OVP_Upload::dir_is_empty( $path ) ) {
+			return null;
+		}
+		$backup = is_dir( $path ) ? OVP_Upload::backup_dir( $path, $rel ) : OVP_Upload::backup_file( $path, $rel );
+		return $backup ?? $this->error( 'ovp_backup_failed', 'Nothing was deleted: a copy is kept first, and it could not be taken (more than 20000 files or 256 MiB, ZipArchive missing, or the backup area is not writable).', 409 );
 	}
 
 	/**
@@ -489,6 +483,167 @@ class Ovp_Module_Plugins_Themes extends Ovp_Module_Base {
 		);
 	}
 
+	// -- Updates --------------------------------------------------------------
+
+	/**
+	 * Body: kind (plugin|theme), target (plugin file or stylesheet), version (the offered one).
+	 * Installs the package that WordPress has on offer. The current folder is kept, and it comes back when the new
+	 * version is not healthy. The code in memory is still the old one, so only a request to the site can tell: an active
+	 * plugin or theme is not updated when the site cannot reach itself. On a multisite the sites that use it are asked (sites_using()).
+	 */
+	public function apply_update( WP_REST_Request $request ): WP_REST_Response|WP_Error {
+		$gate = $this->gate( $request, 'T3' );
+		if ( null !== $gate ) {
+			return $gate;
+		}
+		require_once ABSPATH . 'wp-admin/includes/plugin.php';
+		$body   = (array) $request->get_json_params();
+		$kind   = $this->str( $body['kind'] ?? '' );
+		$target = $this->str( $body['target'] ?? '' );
+		if ( 'plugin' === $kind ) {
+			$bad = $this->plugin_file_error( $target, true );
+			if ( null !== $bad ) {
+				return $bad;
+			}
+			if ( $this->is_self_plugin( $target ) || $this->has_text_domain( $target, 'overlord-wp-fleet' ) ) {
+				return $this->error( 'ovp_self_protected', 'The Overlord plugin is updated with fleet_plugin_rollout, which checks the release signature.', 409 );
+			}
+			$slug = dirname( $target );
+			if ( '.' === $slug ) {
+				return $this->error( 'ovp_update_unsupported', 'A plugin that is a single file has no folder to put back. Update it in wp-admin.', 409 );
+			}
+			$root = WP_PLUGIN_DIR;
+			$from = (string) ( get_plugins()[ $target ]['Version'] ?? '' );
+		} elseif ( 'theme' === $kind ) {
+			if ( ! self::valid_stylesheet( $target ) || ! wp_get_theme( $target )->exists() ) {
+				return $this->error( 'mcp_bridge_not_found', 'Theme not found.', 404 );
+			}
+			$slug = $target;
+			$root = get_theme_root( $target );
+			$from = (string) wp_get_theme( $target )->get( 'Version' );
+		} else {
+			return $this->error( 'mcp_bridge_invalid_payload', 'kind must be plugin or theme.', 400 );
+		}
+
+		$transient = 'update_' . $kind . 's';
+		$offers    = get_site_transient( $transient );
+		$offer     = is_object( $offers ) && is_array( $offers->response ?? null ) ? (array) ( $offers->response[ $target ] ?? array() ) : array();
+		$to        = $this->str( $offer['new_version'] ?? '' );
+		$package   = $this->str( $offer['package'] ?? '' );
+		if ( '' === $to || version_compare( $to, $from, '<=' ) ) {
+			return $this->error( 'ovp_no_update', "WordPress has no update for $target (installed: $from). updates_status with refresh=true asks again.", 409 );
+		}
+		if ( $to !== $this->str( $body['version'] ?? '' ) ) {
+			return $this->error( 'ovp_update_changed', "WordPress offers $target $to, not the version you asked for.", 409 );
+		}
+		if ( '' === $package ) {
+			return $this->error( 'ovp_update_no_package', "The offer for $target has no download address. A paid plugin or theme needs an active license on the site.", 409 );
+		}
+		if ( ! is_php_version_compatible( $this->str( $offer['requires_php'] ?? '' ) ) || ! is_wp_version_compatible( $this->str( $offer['requires'] ?? '' ) ) ) {
+			return $this->error( 'ovp_update_incompatible', "$target $to needs PHP " . $this->str( $offer['requires_php'] ?? '' ) . ' and WordPress ' . $this->str( $offer['requires'] ?? '' ) . ' or newer.', 409 );
+		}
+		$sites  = $this->sites_using( $kind, $target );
+		$active = array() !== $sites;
+		$probe  = 'skipped';
+		if ( $active ) {
+			$bad = $this->probe_sites( $sites, $probe );
+			if ( null !== $bad ) {
+				return $this->error( 'ovp_site_unhealthy', 'Nothing was updated: the site has an error already. ' . $this->str( $bad['error_msg'] ?? '' ), 409 );
+			}
+			if ( 'ok' !== $probe ) {
+				return $this->error( 'loopback_unavailable', 'Nothing was updated: the site cannot reach itself, so a broken update would not be noticed.', 409 );
+			}
+		}
+
+		$inst = $this->install_from_url( $package, $kind, $root, $slug );
+		if ( is_wp_error( $inst ) ) {
+			return $inst;
+		}
+		$main = $root . '/' . ( 'plugin' === $kind ? $target : $target . '/style.css' );
+		$res  = OVP_Upload::activate_guarded(
+			array( 'kind' => $kind, 'slug' => $slug, 'target' => (string) $inst['target'], 'backup' => $inst['backup'] ),
+			static fn(): true|WP_Error => is_file( $main ) ? true : new WP_Error( 'ovp_update_folder', 'The new version has no ' . basename( $main ) . '.' ),
+			$active ? function () use ( $sites, &$probe ): ?array {
+				return $this->probe_sites( $sites, $probe );
+			} : null,
+			null,
+			$active ? array( 'Ovp_Fatal', 'fatal_since' ) : null
+		);
+		$updated = ! empty( $res['activated'] );
+		unset( $res['activated'], $res['restored'], $res['had_backup'] );
+		'plugin' === $kind ? wp_clean_plugins_cache( false ) : wp_clean_themes_cache( false );
+		$offers = get_site_transient( $transient );
+		if ( $updated && is_object( $offers ) && is_array( $offers->response ?? null ) ) { // The other offers stay.
+			unset( $offers->response[ $target ] );
+			$offers->checked[ $target ] = $to;
+			set_site_transient( $transient, $offers );
+		}
+		return $this->success(
+			array( 'kind' => $kind, 'target' => $target, 'from' => $from, 'to' => $to, 'updated' => $updated, 'active' => $active, 'probe' => $probe, 'warnings' => $inst['warnings'] ) + $res
+		);
+	}
+
+	/**
+	 * Ids of the sites that run this plugin or theme, this site first and PROBE_SITES at most. Plugin and theme folders
+	 * are shared by the whole network, so "not active here" does not mean "not active".
+	 *
+	 * @return array<int, int>
+	 */
+	private function sites_using( string $kind, string $target ): array {
+		$here = get_current_blog_id();
+		$ids  = is_multisite() ? array_unique( array_merge( array( $here ), get_sites( array( 'fields' => 'ids', 'number' => 0 ) ) ) ) : array( $here );
+		$use  = array();
+		foreach ( $ids as $id ) {
+			$other = $id !== $here;
+			if ( $other ) {
+				switch_to_blog( $id );
+			}
+			if ( 'plugin' === $kind ? is_plugin_active( $target ) : in_array( $target, array( get_stylesheet(), get_template() ), true ) ) {
+				$use[] = $id;
+			}
+			if ( $other ) {
+				restore_current_blog();
+			}
+			if ( self::PROBE_SITES === count( $use ) ) {
+				break;
+			}
+		}
+		return $use;
+	}
+
+	/**
+	 * health_probe() of each of these sites. $state is ok only when every one of them answered.
+	 *
+	 * @param array<int, int> $sites
+	 * @param-out string $state
+	 * @return array<string, mixed>|null error info of the first unhealthy site
+	 */
+	private function probe_sites( array $sites, string &$state ): ?array {
+		$here = get_current_blog_id();
+		$all  = 'ok';
+		foreach ( $sites as $id ) {
+			$other = $id !== $here;
+			if ( $other ) {
+				switch_to_blog( $id );
+			}
+			$bad = $this->health_probe( $state );
+			if ( $other ) {
+				restore_current_blog();
+			}
+			if ( null !== $bad ) {
+				if ( $other ) {
+					$bad['error_msg'] = $this->str( $bad['error_msg'] ?? '' ) . " (site $id of the network)";
+				}
+				return $bad;
+			}
+			if ( 'ok' !== $state ) {
+				$all = $state;
+			}
+		}
+		$state = $all;
+		return null;
+	}
+
 	// -- Themes ---------------------------------------------------------------
 
 	public function list_themes(): WP_REST_Response {
@@ -528,12 +683,20 @@ class Ovp_Module_Plugins_Themes extends Ovp_Module_Base {
 		if ( null !== $gate ) {
 			return $gate;
 		}
-		$stylesheet = sanitize_key( (string) ( $request->get_json_params()['stylesheet'] ?? '' ) );
-		if ( '' === $stylesheet || ! wp_get_theme( $stylesheet )->exists() ) {
+		$stylesheet = $this->str( $request->get_json_params()['stylesheet'] ?? '' );
+		if ( ! self::valid_stylesheet( $stylesheet ) ) {
+			return $this->error( 'mcp_bridge_invalid_payload', 'Invalid theme stylesheet.', 400 );
+		}
+		if ( ! wp_get_theme( $stylesheet )->exists() ) {
 			return $this->error( 'mcp_bridge_not_found', 'Theme not found.', 404 );
 		}
 		$res = $this->guarded_theme_activation( array( 'slug' => $stylesheet, 'target' => get_theme_root() . '/' . $stylesheet, 'backup' => null ) );
 		return $this->success( $res + array( 'stylesheet' => $stylesheet ) );
+	}
+
+	/** A theme folder name as it is on disk: letter case counts (Divi, Avada). */
+	private static function valid_stylesheet( string $stylesheet ): bool {
+		return 1 === preg_match( '/^[A-Za-z0-9][A-Za-z0-9_.\-]*$/D', $stylesheet ) && ! str_contains( $stylesheet, '..' );
 	}
 
 	public function delete_theme( WP_REST_Request $request ): WP_REST_Response|WP_Error {
@@ -545,7 +708,7 @@ class Ovp_Module_Plugins_Themes extends Ovp_Module_Base {
 		require_once ABSPATH . 'wp-admin/includes/file.php';
 
 		$stylesheet = (string) ( $request->get_json_params()['stylesheet'] ?? '' );
-		if ( 1 !== preg_match( '/^[A-Za-z0-9][A-Za-z0-9_.\-]*$/', $stylesheet ) || str_contains( $stylesheet, '..' ) ) {
+		if ( ! self::valid_stylesheet( $stylesheet ) ) {
 			return $this->error( 'mcp_bridge_invalid_payload', 'Invalid theme stylesheet.', 400 );
 		}
 		if ( function_exists( 'wp_get_theme' ) && ! wp_get_theme( $stylesheet )->exists() ) {
@@ -553,16 +716,20 @@ class Ovp_Module_Plugins_Themes extends Ovp_Module_Base {
 		}
 		$root = function_exists( 'get_theme_root' ) ? realpath( (string) get_theme_root( $stylesheet ) ) : false;
 		$dir  = false === $root ? false : realpath( $root . '/' . $stylesheet );
-		if ( false !== $root && ( false === $dir || dirname( $dir ) !== $root ) ) {
+		if ( false === $dir || dirname( $dir ) !== $root ) {
 			return $this->error( 'mcp_bridge_invalid_payload', 'Theme directory is not a direct child of the themes root.', 400 );
 		}
-		$result     = delete_theme( $stylesheet );
+		$backup = $this->copy_before_delete( $dir, 'themes/' . $stylesheet );
+		if ( $backup instanceof WP_Error ) {
+			return $backup;
+		}
+		$result = delete_theme( $stylesheet );
 
-		if ( is_wp_error( $result ) ) {
-			return $this->error( 'mcp_bridge_delete_failed', $result->get_error_message(), 400 );
+		if ( true !== $result ) {
+			return $this->error( 'mcp_bridge_delete_failed', is_wp_error( $result ) ? $result->get_error_message() : 'WordPress could not delete the theme files.', 400 );
 		}
 
-		return $this->success( array( 'deleted' => $stylesheet ) );
+		return $this->success( array( 'deleted' => $stylesheet, 'backup' => $backup ) );
 	}
 
 	public function export_plugin( WP_REST_Request $request ): WP_REST_Response|WP_Error {
@@ -598,9 +765,9 @@ class Ovp_Module_Plugins_Themes extends Ovp_Module_Base {
 		if ( null !== $gate ) {
 			return $gate;
 		}
-		$stylesheet = sanitize_key( (string) $request->get_param( 'stylesheet' ) );
-		if ( '' === $stylesheet ) {
-			return $this->error( 'mcp_bridge_invalid_payload', 'Provide stylesheet.', 400 );
+		$stylesheet = $this->str( $request->get_param( 'stylesheet' ) );
+		if ( ! self::valid_stylesheet( $stylesheet ) ) {
+			return $this->error( 'mcp_bridge_invalid_payload', 'Invalid theme stylesheet.', 400 );
 		}
 		$root = realpath( get_theme_root() . '/' . $stylesheet );
 		$base = realpath( get_theme_root() );
@@ -638,7 +805,7 @@ class Ovp_Module_Plugins_Themes extends Ovp_Module_Base {
 				continue;
 			}
 			$offset = ( $rel === $cur_path ) ? $cur_off : 0;
-			if ( $offset >= $size ) {
+			if ( $offset > 0 && $offset >= $size ) {
 				continue;
 			}
 			$remain = $size - $offset;
@@ -647,7 +814,7 @@ class Ovp_Module_Plugins_Themes extends Ovp_Module_Base {
 				break;
 			}
 			$take = min( $remain, $max_bytes - $used );
-			if ( $take < 1 ) {
+			if ( $take < 1 && $size > 0 ) {
 				$next = $this->export_cursor( $rel, $offset );
 				break;
 			}
@@ -658,7 +825,7 @@ class Ovp_Module_Plugins_Themes extends Ovp_Module_Base {
 			if ( $offset > 0 ) {
 				fseek( $fh, $offset );
 			}
-			$raw = (string) fread( $fh, $take );
+			$raw = $take > 0 ? (string) fread( $fh, $take ) : '';
 			fclose( $fh );
 			$out[]   = array(
 				'path'     => $rel,

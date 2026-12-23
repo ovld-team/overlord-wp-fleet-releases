@@ -54,6 +54,7 @@ class Ovp_Bridge {
 			new Ovp_Module_Ops_Login(),
 			new Ovp_Module_Updates(),
 			new Ovp_Module_Backup(),
+			new Ovp_Module_Restore(),
 			new Ovp_Module_Migrate(),
 			new Ovp_Module_Media_Push(),
 			new Ovp_Module_Maintenance(),
@@ -66,10 +67,13 @@ class Ovp_Bridge {
 		add_action( 'template_redirect', array( 'Ovp_Media_Rename', 'maybe_redirect' ), 0 );
 		add_action( 'admin_menu', array( 'Ovp_Settings_Page', 'register_menu' ) );
 		add_action( 'admin_notices', array( __CLASS__, 'legacy_notice' ) );
-		add_action( 'pre_user_query', array( __CLASS__, 'hide_service_account_from_user_queries' ) );
+		add_filter( 'authenticate', array( 'Ovp_Auth', 'refuse_service_login' ), PHP_INT_MAX );
+		add_filter( 'allow_password_reset', array( 'Ovp_Auth', 'refuse_service_credentials' ), PHP_INT_MAX, 2 );
+		add_filter( 'wp_is_application_passwords_available_for_user', array( 'Ovp_Auth', 'refuse_service_credentials' ), PHP_INT_MAX, 2 );
 		add_action( 'plugins_loaded', array( __CLASS__, 'maybe_upgrade' ), 5 );
 		add_action( 'init', array( 'Ovp_Fatal', 'ensure_installed' ), 1 );
 		add_action( self::GC_HOOK, array( 'OVP_Upload', 'gc' ) );
+		add_action( self::GC_HOOK, array( 'OVP_Meta_Snapshots', 'daily' ) );
 		add_action( self::GC_HOOK, array( __CLASS__, 'recover_pending' ) );
 		add_action( 'admin_init', array( __CLASS__, 'maybe_recover_pending' ) );
 		add_action( 'init', array( __CLASS__, 'schedule_gc' ), 100 );
@@ -120,6 +124,8 @@ class Ovp_Bridge {
 		}
 		Ovp_Nonce_Store_Wpdb::install();
 		self::purge_legacy();
+		OVP_Meta_Snapshots::adopt_public_files();
+		Ovp_Auth::refresh_service_account();
 		update_option( self::SCHEMA_OPTION, OVP_FLEET_VERSION, true );
 		Ovp_Fleet::schedule_post_update_heartbeat(); // First request on new code after an update.
 	}
@@ -218,6 +224,8 @@ class Ovp_Bridge {
 	public static function activate(): void {
 		Ovp_Nonce_Store_Wpdb::install();
 		self::purge_legacy();
+		OVP_Meta_Snapshots::adopt_public_files();
+		Ovp_Auth::refresh_service_account();
 		update_option( self::SCHEMA_OPTION, OVP_FLEET_VERSION, true );
 		self::recover_pending();
 		Ovp_Fatal::install();
@@ -234,24 +242,5 @@ class Ovp_Bridge {
 		Ovp_Fleet::unschedule();
 		Ovp_Updater::unschedule_tick();
 		wp_clear_scheduled_hook( self::GC_HOOK );
-	}
-
-	/**
-	 * Keep the internal service account out of Users list / wp_list_users() results so
-	 * it never confuses a human admin auditing real users.
-	 *
-	 * @param WP_User_Query $query
-	 */
-	public static function hide_service_account_from_user_queries( WP_User_Query $query ): void {
-		global $wpdb;
-
-		if ( ! is_admin() ) {
-			return;
-		}
-
-		$query->query_where .= $wpdb->prepare(
-			" AND {$wpdb->users}.user_login != %s",
-			OVP_FLEET_SERVICE_USER_LOGIN
-		);
 	}
 }

@@ -4,7 +4,7 @@ Tags: ai, mcp, security, smtp, gutenberg
 Requires at least: 6.0
 Tested up to: 7.0
 Requires PHP: 8.3
-Stable tag: 2.2.0
+Stable tag: 2.3.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -17,14 +17,14 @@ Signed, tiered remote management for WordPress with free SMTP, email templates, 
 * Pairing needs a one-time code from the Fleet panel, plus a master key fingerprint you paste with it. You see exactly what is sent (a consent screen) before it goes out. Re-pairing a paired site is refused: you must Unpair here AND revoke it in the master.
 * A tier cap that you control limits what the master can do, whatever it asks for. You approve it once, on the pairing consent screen, which states the tier being granted; you can lower it, open or close a timed god window, or unpair in Overlord Fleet > Settings at any time:
   * T0 read only
-  * T1 safe edits (content, media, SEO fields). Every change is a two-step confirm: the first call only returns a plan and a short-lived token, the second call with that token applies it.
+  * T1 safe edits (content, media, SEO fields) and the PHP error log. Every change is a two-step confirm: the first call only returns a plan and a short-lived token, the second call with that token applies it.
   * T2 structural: deactivate or delete plugins and themes (never the legacy wp-mcp-bridge plugin, see Uninstall), users, options, search-replace, cron, cache purge
   * T3 full control, no limit: ZIP uploads and plugin or theme install and activate (they run uploaded PHP), raw SQL, read, write and delete any file (including PHP, mu-plugins and this plugin's own folder), replace or delete this plugin, administrator login links. The one thing T3 can still not do is delete or change the `mcp_bridge_service` account, because WordPress deletes everything a user authored when that user is deleted.
-* After pairing the cap equals the tier you approved on the consent screen (a pairing without a tier gives T1). There is an optional timed god window (1 to 1440 minutes). The master may lower the cap remotely, and raise it back only up to the tier you approved, never above it; lowering it in wp-admin also stops the master from raising it back. Automatic updates are a separate setting that only wp-admin can change.
+* After pairing the cap equals the tier you approved on the consent screen (a pairing without a tier gives T1). There is an optional timed god window (1 to 1440 minutes). The master may lower the cap remotely and raise it back up to the tier you approved; it can go higher only when a person asked for it and confirmed it in the master. Once you set the cap in wp-admin your choice is final: the master can lower it but never raise it above that. Automatic updates are a separate setting that only wp-admin can change.
 * Nothing is sent anywhere until you pair. After pairing the plugin sends a signed heartbeat (site facts and the plugin and theme list) every 6 hours to the master or relay you configured, and nothing else.
 * Automatic updates and Fleet rollouts come only from the signed release index on GitHub: such a package is installed only if its Ed25519 signature verifies against a key pinned in the plugin, and it must be newer than the installed version. The one exception is effective tier T3: the master can also replace the plugin with any ZIP (no signature check; version 2.0.6 or newer, no uninstall.php that deletes users or posts, and only when the human asked for it). Since 2.0.8 this plugin (and only this plugin) updates itself automatically; an admin can turn that off in wp-admin, and nothing can change that setting remotely. "Check now" on the settings page only reads the signed index.
 
-The plugin keeps a hidden administrator account named `mcp_bridge_service` that verified, tier-authorised requests run as for the duration of that one request, so WordPress capability checks behave like a logged-in administrator.
+The plugin keeps an administrator account named `mcp_bridge_service` that verified, tier-authorised requests run as for the duration of that one request, so WordPress capability checks behave like a logged-in administrator. The account is listed under Users. Nobody can log in with it: login, application passwords and password reset are refused, and its address is on a domain that cannot receive mail.
 
 == Description ==
 
@@ -56,7 +56,7 @@ Everything below also works from wp-admin, for administrators (manage_options), 
 * Security audit: WordPress and PHP versions, debug flags, XML-RPC, file editor, a user named admin, salts, file permissions, https, outdated plugins.
 * Core file integrity check against the official api.wordpress.org checksums.
 * One-call hardening: disable XML-RPC and the file editor, hide user names from visitors, send security headers.
-* Failed-login lockout per IP address.
+* Failed-login lockout per IP address and user name.
 
 Connection modes: local (an agent on your own machine), remote (the master calls your site and your site calls the master), direct, and proxy (your site reaches the master only through a relay you host).
 
@@ -107,9 +107,12 @@ PHP: this plugin needs PHP 8.3. On an older PHP it loads nothing and shows an ad
 
 == Uninstall ==
 
-Deleting the plugin removes only what it created: its own `ovp_*` options, its replay table, its scheduled events and, once the old 1.x plugin (wp-mcp-bridge) is no longer active, the 1.x credentials (`mcp_bridge_*` options) and the fatal-error drop-ins and state files that carry this plugin's marker. It never deletes, trashes or reassigns a post, page, attachment, menu, term or user. The `mcp_bridge_service` account and everything it authored stay; remove the account by hand in Users if you want to (WordPress then asks where its content goes). Deactivating the plugin only stops its scheduled events.
+Deleting the plugin removes only what it created, on every site of a multisite: its own `ovp_*` options and transients, its replay table, its scheduled events, its private folder with snapshots, backups and staged uploads (`.ovp-data` beside the WordPress folder, or `uploads/ovp-stage`) and, once the old 1.x plugin (wp-mcp-bridge) is no longer active, the 1.x credentials (`mcp_bridge_*` options) the snapshots in `uploads/mcp-bridge` and the fatal-error drop-ins and state files that carry this plugin's marker. It never deletes, trashes or reassigns a post, page, attachment, menu, term or user. The `mcp_bridge_service` account and everything it authored stay; remove the account by hand in Users if you want to (WordPress then asks where its content goes). What else stays: `.ovp-data` when another WordPress folder lies beside this one (both sites may use it), files of others in those folders, and copies you downloaded. Download a backup that you still need before you delete the plugin. Deactivating the plugin only stops its scheduled events.
 
 == Upgrade Notice ==
+
+= 2.3.0 =
+2.3.0: security and data safety fixes. Private snapshots move out of the uploads folder, deletes use the trash or keep a copy, failed updates roll back more safely, and clones and backups name every file they could not read. The bridge account can no longer log in. Update the Fleet master first.
 
 = 2.2.0 =
 2.2.0: a new top-level "Overlord Fleet" menu with Dashboard, SMTP, Email templates, Security, Gutenberg, AI agent and Settings pages, so the 2.1.0 tools can be used from wp-admin. A site admin can create an AI-agent key that reaches only this site. The relay token is now stored encrypted. The old Settings > Overlord WP Fleet address still works.
@@ -130,6 +133,45 @@ Deleting the plugin removes only what it created: its own `ovp_*` options, its r
 A site that was paired by 2.0.6 and has remote raising switched on but no stored ceiling is no longer allowed to be raised back to T3 by the master on its own: its ceiling is now its current cap. To allow T3 again, re-pair the site or set the tier in wp-admin (Settings > Overlord WP Fleet).
 
 == Changelog ==
+
+= 2.3.0 =
+* Added: tables of a restore-grade backup can be restored from Fleet (`site_restore`, T3). They are loaded beside the live tables, checked by row count and checksum, and swapped in at once; when the front page fails after the swap, the previous tables come back. The options of this plugin stay as they are.
+* Added: plugin and theme updates from Fleet (`updates_apply`, T3). When the site fails with the new version, the previous folder comes back and the plugin stays active. On a multisite, up to 3 sites that use the plugin or theme are checked.
+* Changed: pages created with `apply_elementor`, `apply_gutenberg`, `apply_wpbakery` or `apply_wxr` are drafts unless the call sends a status. The answer holds the status and a preview link. An update keeps the status of the page.
+* Changed: the tier cap you set in wp-admin is final. The Fleet master can no longer raise the site above it, and lowering the cap closes an open T3 window at once.
+* Changed: reading the PHP error log needs T1. The answer holds at most 200 lines, without e-mail addresses and credentials.
+* Fixed: backslashes in post content, titles and excerpts are kept. Block attributes with `\u0022` and Windows paths were damaged before. An update with an unknown category or tag now changes nothing.
+* Fixed: `apply_elementor` keeps the template type and version of an existing template, accepts nested widgets and atomic elements, and clears all Elementor caches of the page.
+* Fixed: a plugin version that was rolled back is not installed again automatically. The next newer version is. You can still install the skipped version by hand.
+* Security: `options_sync` shows only a hash and the size of a secret value. Every wp-config copy and `.env` file is served with its secrets masked. Backups and clones leave out all options and private folders of this plugin.
+* Security: the values that `options_sync`, redirect writes, imports and `media_push` replace are no longer written below `uploads/`. They go into the private snapshot store under a random name, and existing files are moved there. A write whose snapshot cannot be saved is refused. `meta_rollback` restores all of them by `snapshot_id`, for 30 days (was 7).
+* Changed: deleting the plugin also removes its snapshots, its staging folder and its transients, on every site of a multisite. See Uninstall for what stays.
+* Security: database tools refuse, below T3, every table whose name ends in a protected name (`wp_2_options`, `wp_shop_users`), and at every tier the tables of another WordPress in the same database.
+* Fixed: a direct write to a core table clears the object cache, so WordPress no longer shows or saves back the old value. `db/rollback` refuses with 409 when a row changed after the write and counts only rows that changed.
+* Fixed: the host search-replace also finds a host before `<`, `)`, a space, a comma, `&` and every other character that cannot be part of a host name, in any letter case. It reports what it skipped (also files over 2 MB or in a `vendor` folder that hold the old host) and what failed, stores old values and a copy of each file first, and can be undone with `meta_rollback`. The copies that an undo needs stay for 30 days, however often a file changes.
+* Fixed: a media rename replaces the path below the uploads folder (`2026/02/hero.jpg`), not the bare file name, so an image with the same name from another month keeps its file, row and pages. Edits of only the title or alt text work, large images (`-scaled`) can be renamed, the redirect keeps the month folder, and a rename can be undone with `meta_rollback` until the old files are cleaned up.
+* Fixed: deleting a user who owns content is refused with the count, unless `reassign` or `delete_content: true` is sent. An empty or unknown role is refused.
+* Fixed: `files_delete` checks that the path is gone and never deletes a file without a copy. Plugin and theme deletes keep a zipped copy first.
+* Fixed: uploading a different image under a used name stores it with a unique name and says so; before, it answered with the old image.
+* Fixed: the clone SQL kept a 64-digit hash in the place of every percent sign. Clone and plugin or theme exports keep empty files. Tables without a primary key are paged in a fixed order.
+* Changed: clone and backup answers have `complete` and `problems`. A file that cannot be read, a file that changes while it is read, a dropped table and a row over 4 MB are named there; the backup tar has a `.NOT-BACKED-UP.txt` note in the place of an unreadable file.
+* Security: the `mcp_bridge_service` administrator is listed under Users and cannot log in: login, application passwords and password reset are refused, and its address moves from the domain of the site to one that cannot receive mail.
+* Fixed: a fatal error no longer switches off the recovery mode of WordPress. The owner gets the recovery mail and the broken plugin can be paused, as without this plugin. The last fatal is recorded in the private data folder, not below `uploads/`.
+* Security: the disabled `mcp-bridge-oob.php` and `mcp-bridge-oob-lib.php` files are gone, and an update removes them from `wp-content`.
+* Fixed: an activation that takes longer than 30 seconds is no longer rolled back by the recovery while it runs. If the previous copy is missing, a rollback leaves the new files in place and says so.
+* Fixed: an update stops with `loopback_unavailable` before anything changes when the site cannot reach itself. Before, the new version was installed, rolled back and blamed.
+* Security: downloads also refuse carrier NAT and cloud metadata addresses (`100.64.0.0/10`), benchmark, multicast and protocol ranges, and IPv6 addresses that carry an IPv4 address.
+* Changed: the login lockout counts per address and user name, so one bot cannot lock out everyone at the same address. It cannot be turned on behind a proxy, and the audit warns if it is on there.
+* Fixed: WooCommerce prices. WooCommerce computes the current price, so a future sale does not start early. An empty value ends a sale and clears weight or stock. A sale price that is not below the regular price is refused.
+* Fixed: a content import maps the image ids of cover, gallery, media and text, file, audio and video blocks and of block backgrounds. A post with an unknown id is refused and the id is named. `example.com` no longer matches `example.com.au`.
+* Fixed: a new menu keeps its page, post and term items, and answers with a result per item. Items can have a parent, the menu a location, and `menu_id` adds items to an existing menu.
+* Fixed: themes in folders with capital letters (`Divi`, `Avada`) can be activated, exported and deleted.
+* Fixed: a single cron event that is run by hand runs once. An event without a callback is an error.
+* Fixed: a forced update check asks WordPress.org now. The answer has `last_checked` from the real check, and `refresh_failed` when there was no answer.
+* Changed: `content/media` answers `{media, total, next_page}` instead of a plain list. Update the Fleet master before this plugin.
+* Fixed: `content/posts` deletes without `force` move every post type to the trash. Before, a product, template or other custom type was deleted for good and the answer said it was in the trash.
+* Fixed: `apply_gutenberg` and `apply_wpbakery` return a snapshot id for a changed page template and warn when it is refused.
+* Changed: the builder catalog lists only Elementor, Gutenberg and WPBakery. Creating a user says when a random password was set. ZIP uploads are shown as T3, which they need.
 
 = 2.2.0 =
 * New: top-level wp-admin menu "Overlord Fleet": Dashboard (status, tier cap, heartbeat, updates, security and SMTP summary, links to every page and to this site in the Fleet panel), SMTP (write-only password, test send), Email templates (edit, sandboxed preview, test send), Security (audit, core file integrity on demand, hardening switches, login limit), Gutenberg (patterns, markup validator), AI agent, Settings. The old Settings > Overlord WP Fleet URL redirects to Settings.

@@ -22,6 +22,16 @@ class Ovp_Net {
 	public const REDIRECT_HOSTS = array( 'github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com' );
 	public const MAX_REDIRECTS  = 3;
 
+	/**
+	 * Never a public web server, whatever this PHP version's "global range" flag says: carrier NAT and cloud metadata,
+	 * protocol assignments, benchmarks, multicast, and the IPv6 forms that carry an IPv4 address (compatible, mapped, NAT64,
+	 * Teredo, 6to4), old site-local addresses and multicast.
+	 */
+	private const DENIED_RANGES = array(
+		'100.64.0.0/10', '192.0.0.0/24', '198.18.0.0/15', '224.0.0.0/4',
+		'::/96', '::ffff:0:0/96', '64:ff9b::/96', '64:ff9b:1::/48', '2001::/32', '2002::/16', 'fec0::/10', 'ff00::/8',
+	);
+
 	/** @var null|callable(string):array<int,string> Test seam for resolve_host_ips(); ignored unless OVP_TESTING is defined. */
 	public static $dns_hook = null;
 
@@ -61,8 +71,26 @@ class Ovp_Net {
 		return false === filter_var(
 			$norm,
 			FILTER_VALIDATE_IP,
-			FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
-		);
+			FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE | FILTER_FLAG_GLOBAL_RANGE
+		) || self::in_ranges( $norm, self::DENIED_RANGES );
+	}
+
+	/** @param array<int,string> $ranges CIDR notation */
+	public static function in_ranges( string $ip, array $ranges ): bool {
+		$bin = inet_pton( $ip );
+		foreach ( false === $bin ? array() : $ranges as $range ) {
+			[ $net, $bits ] = explode( '/', $range );
+			$net  = (string) inet_pton( $net );
+			$full = intdiv( (int) $bits, 8 );
+			$rest = (int) $bits % 8;
+			if ( strlen( $net ) !== strlen( $bin ) || substr( $net, 0, $full ) !== substr( $bin, 0, $full ) ) {
+				continue;
+			}
+			if ( 0 === $rest || ord( $net[ $full ] ) >> ( 8 - $rest ) === ord( $bin[ $full ] ) >> ( 8 - $rest ) ) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	public static function is_blocked_host( string $host ): bool {

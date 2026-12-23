@@ -57,6 +57,7 @@ interface OVP_Db_Backend {
 	 */
 	public function fetch_page( string $table, string $pk, array $cols, int $after, int $limit ): array;
 
+	/** True when the row changed. */
 	public function update_cell( string $table, string $pk, int $pk_val, string $col, string $value ): bool;
 
 	/** @param array<string, mixed> $data @return int|false insert id (0 if none) */
@@ -192,7 +193,7 @@ final class OVP_Db_Backend_WP implements OVP_Db_Backend {
 
 	public function update_cell( string $table, string $pk, int $pk_val, string $col, string $value ): bool {
 		global $wpdb;
-		return false !== $wpdb->update( $table, array( $col => $value ), array( $pk => $pk_val ), array( '%s' ), array( '%d' ) );
+		return 0 < (int) $wpdb->update( $table, array( $col => $value ), array( $pk => $pk_val ), array( '%s' ), array( '%d' ) );
 	}
 
 	/** @param array<string, mixed> $data */
@@ -560,8 +561,9 @@ final class OVP_Db {
 	 * @param array<int, array{t:string,s:string}> $toks
 	 */
 	private static function check_idents( array $toks, string $tier, bool $columns ): ?WP_Error {
-		$prefix = self::be()->prefix();
-		$pl     = strlen( $prefix );
+		$prefix  = self::be()->prefix();
+		$pl      = strlen( $prefix );
+		$foreign = self::foreign_prefixes();
 		foreach ( $toks as $t ) {
 			if ( ! in_array( $t['t'], array( 'word', 'ident' ), true ) ) {
 				continue;
@@ -573,22 +575,86 @@ final class OVP_Db {
 			if ( 0 !== strncasecmp( $l, $prefix, $pl ) ) {
 				continue;
 			}
-			$bare = substr( $l, $pl );
-			if ( str_starts_with( $bare, 'ovp_' ) || str_starts_with( $bare, 'mcp_bridge' ) ) {
-				return self::err( 'ovp_sql_table', 'Plugin tables are not accessible.', 403 );
-			}
-			if ( in_array( $bare, self::SENSITIVE_TABLES, true ) && self::rank( $tier ) < 3 ) {
-				return self::err( 'ovp_sql_table', 'Table ' . $bare . ' is sensitive (use the options/users tools; T3 can query it).', 403 );
+			$err = self::check_name( $l, $tier, true, $foreign );
+			if ( null !== $err ) {
+				return $err;
 			}
 		}
 		return null;
 	}
 
 	/**
+	 * The rules for one name that starts with this site's prefix.
+	 *
+	 * @param array<int, string> $foreign
+	 */
+	private static function check_name( string $lower, string $tier, bool $allow_sensitive_ok, array $foreign ): ?WP_Error {
+		$bare = substr( $lower, strlen( self::be()->prefix() ) );
+		if ( self::is_own( $bare ) ) {
+			return self::err( 'ovp_sql_table', 'Plugin tables are not accessible.', 403 );
+		}
+		foreach ( $foreign as $p ) {
+			if ( str_starts_with( $lower, $p ) ) {
+				return self::err( 'ovp_sql_table', 'Table ' . $lower . ' belongs to another WordPress in this database.', 403 );
+			}
+		}
+		if ( self::is_sensitive( $bare ) && ! ( $allow_sensitive_ok && self::rank( $tier ) >= 3 ) ) {
+			return self::err( 'ovp_sql_table', 'Table ' . $bare . ' is sensitive (use the options/users tools; T3 can query it).', 403 );
+		}
+		return null;
+	}
+
+	/** A table of this plugin, on any site of a multisite. */
+	private static function is_own( string $bare ): bool {
+		$b = self::strip_site( $bare );
+		return str_starts_with( $b, 'ovp_' ) || str_starts_with( $b, 'mcp_bridge' );
+	}
+
+	/** Protected by its last part, whatever stands before it: options, 2_options, shop_options. */
+	private static function is_sensitive( string $bare ): bool {
+		return in_array( self::canon( $bare ), self::SENSITIVE_TABLES, true );
+	}
+
+	/** The protected name a table ends in, else the name without its site number. */
+	private static function canon( string $bare ): string {
+		$b = self::strip_site( $bare );
+		foreach ( self::SENSITIVE_TABLES as $name ) {
+			if ( str_ends_with( $b, '_' . $name ) ) {
+				return $name;
+			}
+		}
+		return $b;
+	}
+
+	/**
+	 * Prefixes of other WordPress installations whose tables lie in this database and start with this site's prefix
+	 * (wp_ and wp_shop_). The sites of the own multisite are not foreign.
+	 *
+	 * @return array<int, string>
+	 */
+	public static function foreign_prefixes(): array {
+		$prefix  = strtolower( self::be()->prefix() );
+		$all     = array_map( 'strtolower', self::be()->tables() );
+		$network = function_exists( 'is_multisite' ) && is_multisite();
+		$out     = array();
+		foreach ( $all as $t ) {
+			$p = substr( $t, 0, -7 );
+			if ( ! str_ends_with( $t, 'options' ) || $p === $prefix || ! str_starts_with( $p, $prefix ) || ! in_array( $p . 'posts', $all, true ) ) {
+				continue;
+			}
+			if ( ! $network || 1 !== preg_match( '/^\d+_$/', substr( $p, strlen( $prefix ) ) ) ) {
+				$out[] = $p;
+			}
+		}
+		return $out;
+	}
+
+	/**
 	 * @param array<int, string> $tables
 	 */
 	private static function check_tables( array $tables, string $tier, bool $allow_sensitive_ok ): ?WP_Error {
-		$prefix = self::be()->prefix();
+		$prefix  = self::be()->prefix();
+		$foreign = self::foreign_prefixes();
 		foreach ( $tables as $t ) {
 			$l = strtolower( $t );
 			if ( 'dual' === $l ) {
@@ -597,12 +663,9 @@ final class OVP_Db {
 			if ( 0 !== strncasecmp( $t, $prefix, strlen( $prefix ) ) ) {
 				return self::err( 'ovp_sql_table', 'Only tables with prefix ' . $prefix . ' are allowed.', 403 );
 			}
-			$bare = substr( $l, strlen( $prefix ) );
-			if ( str_starts_with( $bare, 'ovp_' ) || str_starts_with( $bare, 'mcp_bridge' ) ) {
-				return self::err( 'ovp_sql_table', 'Plugin tables are not accessible.', 403 );
-			}
-			if ( in_array( $bare, self::SENSITIVE_TABLES, true ) && ! ( $allow_sensitive_ok && self::rank( $tier ) >= 3 ) ) {
-				return self::err( 'ovp_sql_table', 'Table ' . $bare . ' is sensitive (use the options/users tools; T3 can query it).', 403 );
+			$err = self::check_name( $l, $tier, $allow_sensitive_ok, $foreign );
+			if ( null !== $err ) {
+				return $err;
 			}
 		}
 		return null;
@@ -807,17 +870,13 @@ final class OVP_Db {
 
 	/** @return array<int, string> */
 	public static function tables( string $tier = 'T0' ): array {
-		$out    = array();
-		$prefix = self::be()->prefix();
+		$out     = array();
+		$prefix  = self::be()->prefix();
+		$foreign = self::foreign_prefixes();
 		foreach ( self::be()->tables() as $t ) {
-			$bare = strtolower( substr( $t, strlen( $prefix ) ) );
-			if ( 0 !== strncasecmp( $t, $prefix, strlen( $prefix ) ) || str_starts_with( $bare, 'ovp_' ) || str_starts_with( $bare, 'mcp_bridge' ) ) {
-				continue;
+			if ( 0 === strncasecmp( $t, $prefix, strlen( $prefix ) ) && null === self::check_name( strtolower( $t ), $tier, true, $foreign ) ) {
+				$out[] = $t;
 			}
-			if ( in_array( $bare, self::SENSITIVE_TABLES, true ) && self::rank( $tier ) < 3 ) {
-				continue;
-			}
-			$out[] = $t;
 		}
 		return $out;
 	}
@@ -828,7 +887,7 @@ final class OVP_Db {
 		$out    = array();
 		foreach ( self::tables( 'T3' ) as $t ) {
 			$bare = strtolower( substr( $t, strlen( $prefix ) ) );
-			if ( ! in_array( $bare, array( 'users', 'usermeta', 'signups', 'registration_log', 'sitemeta', ...self::CREDENTIAL_TABLES ), true ) ) {
+			if ( 'options' === self::strip_site( $bare ) || ! self::is_sensitive( $bare ) ) {
 				$out[] = $t;
 			}
 		}
@@ -935,7 +994,7 @@ final class OVP_Db {
 					}
 				}
 			}
-			$norm    = array_values( array_unique( array_map( array( self::class, 'strip_site' ), $bares ) ) );
+			$norm    = array_values( array_unique( array_map( array( self::class, 'canon' ), $bares ) ) );
 			$core_in = array_values( array_filter( $norm, static fn( string $b ): bool => in_array( $b, self::CORE_TABLES, true ) ) );
 			$guard   = array_values( array_filter( $norm, static fn( string $b ): bool => in_array( $b, self::CORE_TABLES, true ) || in_array( $b, self::SENSITIVE_TABLES, true ) ) );
 			$is_ddl  = in_array( $first, array( 'drop', 'truncate', 'alter', 'create' ), true );
@@ -966,13 +1025,13 @@ final class OVP_Db {
 			}
 			$destructive = ( $is_ddl && array() !== $guard ) || ( $dml_dest && array() !== $core_in );
 			$confirm     = $confirm || $destructive;
-			if ( $is_ddl && in_array( $first, array( 'drop', 'truncate' ), true ) && in_array( 'options', $norm, true ) ) {
+			if ( $is_ddl && in_array( $first, array( 'drop', 'truncate' ), true ) && in_array( 'options', array_map( array( self::class, 'strip_site' ), $bares ), true ) ) {
 				$wipes = true;
 			}
 			$rows = array();
 			if ( $destructive && $with_counts ) {
 				foreach ( $bares as $raw ) {
-					$b = self::strip_site( $raw );
+					$b = self::canon( $raw );
 					if ( ! in_array( $b, $guard, true ) ) {
 						continue;
 					}
@@ -1060,16 +1119,40 @@ final class OVP_Db {
 		if ( $dml ) {
 			$be->commit();
 		}
+		if ( array() !== array_filter( array_column( $full['plan'], 'core_tables' ) ) ) {
+			self::flush_cache();
+		}
 		return array( 'results' => $results, 'atomic' => $dml ) + ( $full['wipes_options'] ? array( 'invariant_check' => 'skipped: the options table was dropped or truncated' ) : array() );
 	}
 
-	/** Digest of options rows the SQL tools must never change. */
+	/** WordPress keeps rows of core tables in the object cache, and SQL goes past it. */
+	private static function flush_cache( ?string $table = null ): void {
+		if ( null !== $table && ! in_array( self::canon( strtolower( substr( $table, strlen( self::be()->prefix() ) ) ) ), array( ...self::CORE_TABLES, ...self::SENSITIVE_TABLES ), true ) ) {
+			return;
+		}
+		if ( function_exists( 'wp_cache_flush' ) ) {
+			wp_cache_flush();
+		}
+	}
+
+	/** Digest of options rows the SQL tools must never change, on every site of a multisite. */
 	private static function own_rows_fingerprint(): string {
+		$out = '';
+		foreach ( self::be()->tables() as $t ) {
+			$own = self::be()->prefix();
+			if ( str_starts_with( $t, $own ) && 'options' === self::strip_site( substr( $t, strlen( $own ) ) ) ) {
+				$out .= self::own_rows_of( $t );
+			}
+		}
+		return hash( 'sha256', $out );
+	}
+
+	private static function own_rows_of( string $table ): string {
 		$be   = self::be();
-		$t    = '`' . str_replace( '`', '', $be->prefix() ) . 'options`';
+		$t    = '`' . str_replace( '`', '', $table ) . '`';
 		$names = "'" . implode( "','", array( 'auth_key', 'secure_auth_key', 'logged_in_key', 'nonce_key', 'auth_salt', 'secure_auth_salt', 'logged_in_salt', 'nonce_salt' ) ) . "'";
 		$rows = $be->select( "SELECT option_name, MD5(option_value) AS h FROM {$t} WHERE option_name LIKE 'ovp\\_%' OR option_name LIKE 'mcp\\_bridge\\_%' OR option_name IN ({$names}) ORDER BY option_name" );
-		return hash( 'sha256', (string) json_encode( $rows ) );
+		return $table . (string) json_encode( $rows );
 	}
 
 	// -- db_write (T2) -------------------------------------------------------------------------------
@@ -1136,7 +1219,8 @@ final class OVP_Db {
 			if ( ! empty( $opts['dry_run'] ) ) {
 				return array( 'dry_run' => true, 'would_affect' => 1 );
 			}
-			$snap = array( 'op' => 'insert', 'table' => $table, 'pk' => $pk, 'rows' => array(), 'actor' => substr( (string) ( $opts['actor'] ?? '' ), 0, 120 ), 'tier' => 'T2' );
+			$before = array();
+			$snap   = array( 'op' => 'insert', 'table' => $table, 'pk' => $pk, 'rows' => array(), 'actor' => substr( (string) ( $opts['actor'] ?? '' ), 0, 120 ), 'tier' => 'T2' );
 		}
 		if ( 'insert' !== $op ) {
 			$sid = OVP_Meta_Snapshots::save( $snap );
@@ -1152,26 +1236,37 @@ final class OVP_Db {
 			$sid = null;
 			if ( null !== $pk && $id > 0 ) {
 				$snap['inserted_pk'] = $id;
+				$snap['after']       = array( self::row_hash( $table, $pk, $id ) );
 				$sid                 = OVP_Meta_Snapshots::save( $snap );
 				if ( $sid instanceof WP_Error ) {
 					$sid = null;
 				}
 			}
+			self::flush_cache( $table );
 			return array( 'insert_id' => $id, 'rows_affected' => 1, 'snapshot_id' => $sid );
 		}
 		$n = 'update' === $op ? $be->update_rows( $table, $data, $where ) : $be->delete_rows( $table, $where );
 		if ( false === $n ) {
 			return self::err( 'ovp_sql_failed', self::short_error( $be->last_error() ), 400, array( 'snapshot_id' => $sid ) );
 		}
+		OVP_Meta_Snapshots::amend( $sid, array( 'after' => array_map( static fn( array $row ): ?string => self::row_hash( $table, (string) $pk, $row[ (string) $pk ] ), $before ) ) );
+		self::flush_cache( $table );
 		return array( 'rows_affected' => (int) $n, 'snapshot_id' => $sid );
 	}
 
+	/** Digest of one row, null when it does not exist. */
+	private static function row_hash( string $table, string $pk, mixed $id ): ?string {
+		$row = self::be()->select_where( $table, array( $pk => (int) $id ), 1 )[0] ?? null;
+		return null === $row ? null : hash( 'sha256', serialize( array_map( static fn( mixed $v ): ?string => null === $v ? null : (string) $v, $row ) ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions -- hashed only.
+	}
+
 	/**
-	 * Undo a db_write or search_replace snapshot.
+	 * Undo a db_write or search_replace snapshot. Refuses (409) when a row or cell changed after the snapshotted
+	 * write, unless $force at T3. Counts only rows that really changed.
 	 *
 	 * @return array<string, mixed>|WP_Error
 	 */
-	public static function rollback( string $snapshot_id, string $tier ): array|WP_Error {
+	public static function rollback( string $snapshot_id, string $tier, bool $force = false ): array|WP_Error {
 		if ( self::rank( $tier ) < 2 ) {
 			return self::err( 'ovp_tier_denied', 'db_rollback needs T2.', 403 );
 		}
@@ -1179,43 +1274,70 @@ final class OVP_Db {
 		if ( $s instanceof WP_Error ) {
 			return $s;
 		}
-		$be = self::be();
-		if ( 'search_replace' === ( $s['op'] ?? '' ) ) {
-			$n = 0;
-			foreach ( (array) $s['cells'] as $c ) {
-				if ( in_array( (string) $c['table'], self::sr_tables(), true ) && $be->update_cell( (string) $c['table'], (string) $c['pk'], (int) $c['id'], (string) $c['col'], (string) $c['old'] ) ) {
-					++$n;
-				}
-			}
-			OVP_Meta_Snapshots::mark_rolled_back( $snapshot_id );
-			return array( 'rolled_back' => true, 'cells_restored' => $n );
+		if ( 'change' === ( $s['kind'] ?? '' ) ) {
+			return Ovp_Change::rollback( $snapshot_id, $s, array( 'tier' => $tier, 'force' => $force ) );
 		}
+		$be    = self::be();
+		$op    = (string) ( $s['op'] ?? '' );
+		$cells = 'search_replace' === $op ? (array) $s['cells'] : array();
+		$rows  = 'insert' === $op ? array( array( (string) $s['pk'] => (int) ( $s['inserted_pk'] ?? 0 ) ) ) : (array) ( $s['rows'] ?? array() );
+		$pk    = (string) ( $s['pk'] ?? '' );
 		$table = (string) ( $s['table'] ?? '' );
-		if ( ! in_array( $table, self::tables( 'T2' ), true ) ) {
-			return self::err( 'ovp_sql_table', 'Table not writable.', 403 );
+		if ( 'search_replace' !== $op && ! in_array( $op, array( 'insert', 'update', 'delete' ), true ) ) {
+			return self::err( 'ovp_snapshot_kind', 'This snapshot belongs to another rollback route (meta/rollback).', 400 );
 		}
-		$pk = $s['pk'] ?? null;
-		$n  = 0;
-		if ( 'insert' === $s['op'] ) {
-			if ( null !== $pk && isset( $s['inserted_pk'] ) ) {
-				$r = $be->delete_rows( $table, array( (string) $pk => (int) $s['inserted_pk'] ) );
-				$n = false === $r ? 0 : (int) $r;
+		$allowed = 'search_replace' === $op ? self::sr_tables() : self::tables( 'T2' );
+		foreach ( 'search_replace' === $op ? array_unique( array_column( $cells, 'table' ) ) : array( $table ) as $t ) {
+			if ( ! in_array( $t, $allowed, true ) ) {
+				return self::err( 'ovp_sql_table', 'Table not writable.', 403 );
 			}
-		} elseif ( null !== $pk ) {
-			foreach ( (array) $s['rows'] as $row ) {
-				if ( 'delete' === $s['op'] ) {
-					$n += false === $be->insert_row( $table, $row ) ? 0 : 1;
-				} else {
-					$key  = array( (string) $pk => $row[ (string) $pk ] );
-					$data = $row;
-					unset( $data[ (string) $pk ] );
-					$r = $be->update_rows( $table, $data, $key );
-					$n += false === $r ? 0 : 1;
+		}
+
+		// A snapshot without after-values (written by 2.2.0 or older) cannot prove that nothing changed.
+		$conflicts = array();
+		foreach ( $cells as $c ) {
+			$now = $be->select_where( (string) $c['table'], array( (string) $c['pk'] => (int) $c['id'] ), 1 )[0][ (string) $c['col'] ] ?? null;
+			if ( null === $now || hash( 'sha256', (string) $now ) !== ( $c['after'] ?? '' ) ) {
+				$conflicts[] = $c['table'] . '.' . $c['col'] . ' ' . $c['id'];
+			}
+		}
+		if ( array() === $cells ) {
+			foreach ( $rows as $i => $row ) {
+				if ( ! array_key_exists( $i, (array) ( $s['after'] ?? array() ) ) || self::row_hash( $table, $pk, $row[ $pk ] ) !== $s['after'][ $i ] ) {
+					$conflicts[] = $table . ' ' . $row[ $pk ];
 				}
 			}
 		}
+		if ( array() !== $conflicts && ( ! $force || self::rank( $tier ) < 3 ) ) {
+			return self::err( 'ovp_state_changed', 'Changed after the snapshotted write: ' . implode( '; ', array_slice( $conflicts, 0, 10 ) ) . '. Nothing was restored. force=true needs T3.', 409, array( 'conflicts' => array_slice( $conflicts, 0, 100 ) ) );
+		}
+
+		$be->begin( false );
+		$n      = 0;
+		$failed = false;
+		foreach ( $cells as $c ) {
+			$n += $be->update_cell( (string) $c['table'], (string) $c['pk'], (int) $c['id'], (string) $c['col'], (string) $c['old'] ) ? 1 : 0;
+		}
+		foreach ( array() === $cells ? $rows : array() as $row ) {
+			$key = array( $pk => $row[ $pk ] );
+			if ( 'insert' === $op ) {
+				$r = $be->delete_rows( $table, $key );
+			} elseif ( 'delete' === $op ) {
+				$r = false === $be->insert_row( $table, $row ) ? false : 1;
+			} else {
+				$r = $be->update_rows( $table, array_diff_key( $row, $key ), $key );
+			}
+			$failed = $failed || false === $r;
+			$n     += (int) $r;
+		}
+		if ( $failed || $n < count( $cells ) && array() === $conflicts ) {
+			$be->rollback();
+			return self::err( 'ovp_rollback_failed', 'The database refused an old value; nothing was restored: ' . self::short_error( $be->last_error() ), 500 );
+		}
+		$be->commit();
+		self::flush_cache();
 		OVP_Meta_Snapshots::mark_rolled_back( $snapshot_id );
-		return array( 'rolled_back' => true, 'rows_restored' => $n );
+		return array( 'rolled_back' => true, ( 'search_replace' === $op ? 'cells_restored' : 'rows_restored' ) => $n );
 	}
 
 	// -- search / replace -------------------------------------------------------------------------------
@@ -1385,7 +1507,7 @@ final class OVP_Db {
 			if ( array() === $cols ) {
 				continue;
 			}
-			$is_options = strtolower( $table ) === strtolower( $prefix . 'options' );
+			$is_options = 'options' === self::strip_site( strtolower( substr( $table, strlen( $prefix ) ) ) );
 			$after      = $table === $cur['t'] ? $cur['p'] : 0;
 			$stop       = false;
 			while ( true ) {
@@ -1455,7 +1577,7 @@ final class OVP_Db {
 		}
 		$snap = array(
 			'op'    => 'search_replace',
-			'cells' => array_map( static fn( array $c ): array => array( 'table' => $c['table'], 'pk' => $c['pk'], 'id' => $c['id'], 'col' => $c['col'], 'old' => $c['old'] ), $cells ),
+			'cells' => array_map( static fn( array $c ): array => array( 'table' => $c['table'], 'pk' => $c['pk'], 'id' => $c['id'], 'col' => $c['col'], 'old' => $c['old'], 'after' => hash( 'sha256', $c['new'] ) ), $cells ),
 			'tier'  => 'T2',
 			'actor' => substr( (string) ( $args['actor'] ?? '' ), 0, 120 ),
 		);
@@ -1463,14 +1585,22 @@ final class OVP_Db {
 		if ( $sid instanceof WP_Error ) {
 			return $sid;
 		}
-		$ok = 0;
-		foreach ( $cells as $c ) {
+		$done   = array();
+		$failed = array();
+		foreach ( $cells as $i => $c ) {
 			if ( $be->update_cell( $c['table'], $c['pk'], $c['id'], $c['col'], $c['new'] ) ) {
-				++$ok;
+				$done[] = $snap['cells'][ $i ];
+			} else {
+				$failed[] = array( 'table' => $c['table'], 'id' => $c['id'], 'col' => $c['col'] );
 			}
 		}
+		if ( array() !== $failed ) {
+			OVP_Meta_Snapshots::amend( $sid, array( 'cells' => $done ) );
+			$out['failed'] = array_slice( $failed, 0, 100 );
+		}
+		self::flush_cache();
 		$out['snapshot_id']   = $sid;
-		$out['cells_applied'] = $ok;
+		$out['cells_applied'] = count( $done );
 		return $out;
 	}
 }

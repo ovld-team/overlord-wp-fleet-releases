@@ -16,6 +16,15 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class Ovp_Migrate_Util {
 
+	/**
+	 * State of this plugin that never leaves the site in a backup or clone: keys, connection, tier cap, mail settings.
+	 * Prefixes, so an option added later is covered. For a WHERE clause on the options table.
+	 */
+	public const PRIVATE_OPTIONS_SQL = "option_name NOT LIKE 'ovp\\_%' AND option_name NOT LIKE '\\_ovp\\_%' AND option_name NOT LIKE 'mcp\\_bridge\\_%'";
+
+	/** The same for files, relative to wp-content: the staging area and the store for snapshots, exports and fatals. */
+	public const PRIVATE_DIRS = array( 'uploads/ovp-stage', 'uploads/mcp-bridge' );
+
 	/** Meta keys never exported/imported by default (regenerated or per-site state). */
 	public const DEFAULT_META_EXCLUDE = array(
 		'_edit_lock',
@@ -60,31 +69,6 @@ class Ovp_Migrate_Util {
 			return false === $dec ? '' : $dec;
 		}
 		return isset( $item['raw'] ) ? (string) $item['raw'] : '';
-	}
-
-	/**
-	 * Server-side store for before-snapshots and previous values.
-	 */
-	public static function backup_dir(): string {
-		$dir = Ovp_Fatal::store_dir() . '/backups';
-		if ( ! is_dir( $dir ) ) {
-			wp_mkdir_p( $dir );
-		}
-		return $dir;
-	}
-
-	/**
-	 * @param array<string, mixed> $record
-	 * @return string path relative to wp-content
-	 */
-	public static function snapshot_append( string $batch, array $record ): string {
-		$batch = preg_replace( '/[^A-Za-z0-9_-]/', '', $batch ) ?: gmdate( 'Ymd\THis\Z' );
-		$file  = self::backup_dir() . '/' . $batch . '.jsonl';
-		$line  = wp_json_encode( $record, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE );
-		if ( is_string( $line ) ) {
-			file_put_contents( $file, $line . "\n", FILE_APPEND | LOCK_EX );
-		}
-		return 'uploads/mcp-bridge/backups/' . basename( $file );
 	}
 
 	// -- attachment references ------------------------------------------------
@@ -198,105 +182,136 @@ class Ovp_Migrate_Util {
 		return false === $out ? new WP_Error( 'mcp_bridge_elementor_inexact', 'Could not re-encode _elementor_data.' ) : $out;
 	}
 
+	/** Attributes of core blocks that hold an attachment id, or a list of them. Ids of other blocks point to posts, terms or menus. */
+	private const BLOCK_ID_ATTRS = array(
+		'image'      => 'id',
+		'cover'      => 'id',
+		'file'       => 'id',
+		'audio'      => 'id',
+		'video'      => 'id',
+		'media-text' => 'mediaId',
+		'gallery'    => 'ids',
+	);
+
+	/** An opening or self-closing block comment with attributes: the token pattern of WP_Block_Parser. */
+	private const BLOCK_PATTERN = '/(<!--\s+wp:)([a-z][a-z0-9_-]*\/)?([a-z][a-z0-9_-]*)(\s+)({(?:(?:[^}]+|}+(?=})|(?!}\s+\/?-->).)*+)?})(\s+\/?-->)/s';
+
 	/**
-	 * Attachment ids found in post_content (classic/blocks/gallery shortcode).
+	 * Attachment ids found in post_content (blocks, classic images, gallery shortcode).
 	 *
 	 * @return array<int, int>
 	 */
 	public static function content_ids( string $content ): array {
 		$ids = array();
-		if ( preg_match_all( '/wp-image-(\d+)/', $content, $m ) ) {
-			foreach ( $m[1] as $v ) {
-				$ids[] = (int) $v;
+		self::map_content(
+			$content,
+			static function ( int $id ) use ( &$ids ): int {
+				$ids[] = $id;
+				return $id;
 			}
-		}
-		if ( preg_match_all( '/<!--\s*wp:image\s+\{[^}]*"id":(\d+)/', $content, $m ) ) {
-			foreach ( $m[1] as $v ) {
-				$ids[] = (int) $v;
-			}
-		}
-		if ( preg_match_all( '/\[gallery[^\]]*\bids=["\']([\d,\s]+)["\']/', $content, $m ) ) {
-			foreach ( $m[1] as $list ) {
-				foreach ( explode( ',', $list ) as $v ) {
-					if ( (int) trim( $v ) > 0 ) {
-						$ids[] = (int) trim( $v );
-					}
-				}
-			}
-		}
-		return array_values( array_unique( array_filter( $ids ) ) );
+		);
+		return array_values( array_unique( $ids ) );
 	}
 
 	/**
 	 * @param array<int, int> $id_map
-	 * @param array<int, int> $unmapped
+	 * @param array<int, int> $unmapped collected ids with no mapping; they stay as they are
 	 */
 	public static function remap_content( string $content, array $id_map, array &$unmapped ): string {
-		$content = (string) preg_replace_callback(
-			'/wp-image-(\d+)/',
-			static function ( array $m ) use ( $id_map, &$unmapped ): string {
-				$old = (int) $m[1];
-				if ( isset( $id_map[ $old ] ) ) {
-					return 'wp-image-' . $id_map[ $old ];
+		return self::map_content(
+			$content,
+			static function ( int $old ) use ( $id_map, &$unmapped ): int {
+				if ( ! isset( $id_map[ $old ] ) ) {
+					$unmapped[] = $old;
+					return $old;
 				}
-				$unmapped[] = $old;
-				return $m[0];
-			},
-			$content
-		);
-		$content = (string) preg_replace_callback(
-			'/(<!--\s*wp:image\s+\{[^}]*"id":)(\d+)/',
-			static function ( array $m ) use ( $id_map, &$unmapped ): string {
-				$old = (int) $m[2];
-				if ( isset( $id_map[ $old ] ) ) {
-					return $m[1] . $id_map[ $old ];
-				}
-				$unmapped[] = $old;
-				return $m[0];
-			},
-			$content
-		);
-		return (string) preg_replace_callback(
-			'/(\[gallery[^\]]*\bids=["\'])([\d,\s]+)(["\'])/',
-			static function ( array $m ) use ( $id_map, &$unmapped ): string {
-				$parts = array();
-				foreach ( explode( ',', $m[2] ) as $v ) {
-					$old = (int) trim( $v );
-					if ( $old < 1 ) {
-						continue;
-					}
-					if ( isset( $id_map[ $old ] ) ) {
-						$parts[] = (string) $id_map[ $old ];
-					} else {
-						$unmapped[] = $old;
-						$parts[]    = (string) $old;
-					}
-				}
-				return $m[1] . implode( ',', $parts ) . $m[3];
-			},
-			$content
+				return $id_map[ $old ];
+			}
 		);
 	}
 
 	/**
-	 * Replace host URL variants (https/http/protocol-relative, JSON-escaped too).
+	 * Give every attachment id in post_content to $fn and write back what it returns. A block comment is
+	 * encoded again only when one of its ids changed, so all other bytes stay.
+	 *
+	 * @param callable(int): int $fn
+	 */
+	private static function map_content( string $content, callable $fn ): string {
+		$list    = static fn( string $ids ): string => implode( ',', array_map( $fn, array_filter( array_map( 'intval', explode( ',', $ids ) ), static fn( int $id ): bool => $id > 0 ) ) );
+		$content = self::replace(
+			self::BLOCK_PATTERN,
+			static function ( array $m ) use ( $fn ): string {
+				$attrs = json_decode( $m[5] );
+				if ( ! is_object( $attrs ) ) {
+					return $m[0];
+				}
+				$before = json_encode( $attrs );
+				if ( in_array( $m[2], array( '', 'core/' ), true ) && isset( self::BLOCK_ID_ATTRS[ $m[3] ] ) ) {
+					self::map_property( $attrs, self::BLOCK_ID_ATTRS[ $m[3] ], $fn );
+				}
+				$background = $attrs->style->background->backgroundImage ?? null; // Block support, any block.
+				if ( is_object( $background ) ) {
+					self::map_property( $background, 'id', $fn );
+				}
+				return json_encode( $attrs ) === $before ? $m[0] : $m[1] . $m[2] . $m[3] . $m[4] . serialize_block_attributes( (array) $attrs ) . $m[6];
+			},
+			$content
+		);
+		// The gallery repeats the id in data-id; elsewhere data-id can be anything.
+		$content = self::replace(
+			'/<img\b[^>]*\bwp-image-\d[^>]*>/i',
+			static fn( array $m ): string => self::replace( '/(\sdata-id=["\']?)([1-9]\d*)/', static fn( array $d ): string => $d[1] . $fn( (int) $d[2] ), $m[0] ),
+			$content
+		);
+		$content = self::replace( '/\bwp-image-([1-9]\d*)/', static fn( array $m ): string => 'wp-image-' . $fn( (int) $m[1] ), $content );
+		return self::replace( '/(\[gallery[^\]]*\bids=["\'])([\d,\s]+)(["\'])/', static fn( array $m ): string => $m[1] . $list( $m[2] ) . $m[3], $content );
+	}
+
+	/** @param callable(int): int $fn */
+	private static function map_property( object $node, string $key, callable $fn ): void {
+		$one = static function ( mixed $id ) use ( $fn ): mixed {
+			if ( is_int( $id ) && $id > 0 ) {
+				return $fn( $id );
+			}
+			return is_string( $id ) && ctype_digit( $id ) && (int) $id > 0 ? (string) $fn( (int) $id ) : $id;
+		};
+		if ( isset( $node->$key ) ) {
+			$node->$key = is_array( $node->$key ) ? array_map( $one, $node->$key ) : $one( $node->$key );
+		}
+	}
+
+	/** preg_replace_callback() that never turns content into an empty string when PCRE gives up. */
+	private static function replace( string $pattern, callable $fn, string $subject ): string {
+		$out = preg_replace_callback( $pattern, $fn, $subject );
+		if ( null === $out ) {
+			throw new RuntimeException( 'The content could not be searched for attachment ids: ' . preg_last_error_msg() );
+		}
+		return $out;
+	}
+
+	/**
+	 * Replace the host in URLs (https/http/protocol-relative, JSON-escaped too). A longer host stays:
+	 * example.com does not match example.com.au (the rule of the host search-replace).
 	 * Serialized values are not touched by callers (length prefixes).
 	 *
 	 * @param array<string, string> $hosts from host => to host
 	 */
 	public static function rewrite_hosts( string $value, array $hosts ): string {
+		$map = array();
 		foreach ( $hosts as $from => $to ) {
-			$from = trim( $from );
-			$to   = trim( $to );
-			if ( '' === $from || '' === $to ) {
-				continue;
-			}
-			foreach ( array( 'https://', 'http://', '//' ) as $scheme ) {
-				$value = str_replace( $scheme . $from, $scheme . $to, $value );
-				$value = str_replace( str_replace( '/', '\\/', $scheme . $from ), str_replace( '/', '\\/', $scheme . $to ), $value );
+			if ( '' !== trim( $from ) && '' !== trim( $to ) ) {
+				$map[ strtolower( trim( $from ) ) ] = trim( $to );
 			}
 		}
-		return $value;
+		if ( array() === $map ) {
+			return $value;
+		}
+		$names = implode( '|', array_map( static fn( string $h ): string => preg_quote( $h, '~' ), array_map( 'strval', array_keys( $map ) ) ) );
+		return self::replace(
+			'~(//|\\\\/\\\\/)(' . $names . ')(?![a-z0-9-]|\.[a-z0-9])~i',
+			static fn( array $m ): string => $m[1] . $map[ strtolower( $m[2] ) ],
+			$value
+		);
 	}
 
 	/**

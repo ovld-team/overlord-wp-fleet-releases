@@ -1,6 +1,6 @@
 <?php
 /**
- * Install/remove fatal drop-ins and the oob token hash. Hostinger has no cPanel
+ * Installs the fatal drop-ins and reads what they record. Hostinger has no cPanel
  * error_log; these files are the probe that still works when REST is 500.
  *
  * @package Overlord_WP_Fleet
@@ -17,29 +17,16 @@ class Ovp_Fatal {
 
 	public const MARKER     = 'MCP_BRIDGE_FATAL_DROPIN';
 	public const SHOW_OPT   = 'mcp_bridge_show_fatals';
-	public const STORE_REL  = 'uploads/mcp-bridge';
+	/** Where versions up to 2.2.0 and the legacy 1.x plugin keep their state. A web server may hand this folder out. */
+	private const OLD_STORE = 'uploads/mcp-bridge';
 
-	public static function store_dir(): string {
-		$dir = trailingslashit( WP_CONTENT_DIR ) . self::STORE_REL;
-		if ( ! is_dir( $dir ) ) {
-			wp_mkdir_p( $dir );
+	/** Folder of the record and the show flag: the private data folder, or the one of the legacy plugin while it runs. */
+	private static function store_dir(): ?string {
+		if ( Ovp_Migration::legacy_active() ) {
+			return trailingslashit( WP_CONTENT_DIR ) . self::OLD_STORE;
 		}
-		$index_html = $dir . '/index.html';
-		if ( ! is_file( $index_html ) ) {
-			file_put_contents( $index_html, '' );
-		}
-		$index_php = $dir . '/index.php';
-		if ( ! is_file( $index_php ) ) {
-			file_put_contents( $index_php, "<?php\nhttp_response_code( 403 );\nexit;\n" );
-		}
-		$htaccess = $dir . '/.htaccess';
-		if ( ! is_file( $htaccess ) ) {
-			file_put_contents(
-				$htaccess,
-				"<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n<IfModule LiteSpeed>\nRewriteEngine On\nRewriteRule .* - [F,L]\n</IfModule>\nOptions -Indexes\n"
-			);
-		}
-		return $dir;
+		$dir = OVP_Upload::base_dir();
+		return is_string( $dir ) ? $dir : null;
 	}
 
 	/** The wporg build ships no drop-ins and never writes into wp-content or mu-plugins. */
@@ -51,56 +38,40 @@ class Ovp_Fatal {
 		if ( ! self::dropins_supported() ) {
 			return;
 		}
-		$ver = (string) get_option( 'mcp_bridge_fatal_dropin', '' );
-		if ( OVP_FLEET_VERSION !== $ver ) {
+		// OVP_Upload::remember_root() deletes the option when the data folder moves: its path is part of the drop-ins.
+		if ( OVP_FLEET_VERSION !== (string) get_option( 'mcp_bridge_fatal_dropin', '' ) ) {
 			self::install();
-			return;
 		}
-		self::write_oob_hash();
 	}
 
 	public static function install(): array {
 		if ( ! self::dropins_supported() ) {
-			return array(
-				'installed' => array( 'skipped' => 'not-in-build' ),
-				'store'     => 'wp-content/' . self::STORE_REL,
-				'showing'   => false,
-			);
+			return array( 'installed' => array( 'skipped' => 'not-in-build' ), 'store' => '', 'showing' => false );
 		}
 		// The legacy 1.x plugin owns the same drop-in files (same names, same marker). Overwriting them
 		// while it runs would flip-flop with its own installer; Ovp_Migration::retire installs ours.
 		if ( Ovp_Migration::legacy_active() ) {
-			return array(
-				'installed' => array( 'skipped' => 'legacy-active' ),
-				'store'     => 'wp-content/' . self::STORE_REL,
-				'showing'   => false,
-			);
+			return array( 'installed' => array( 'skipped' => 'legacy-active' ), 'store' => '', 'showing' => false );
 		}
-		$dir = self::store_dir();
-		self::write_oob_hash();
+		$store = self::store_dir();
+		self::remove_old_files( $store );
 
 		$copied = array();
-		$root = trailingslashit( dirname( __DIR__ ) );
-		$copied['fatal-error-handler'] = self::copy_dropin(
+		$root   = trailingslashit( dirname( __DIR__ ) );
+		$copied['fatal-error-handler'] = self::write_dropin(
 			$root . 'dropins/fatal-error-handler.php',
-			trailingslashit( WP_CONTENT_DIR ) . 'fatal-error-handler.php'
-		);
-		$copied['oob'] = self::copy_dropin(
-			$root . 'dropins/mcp-bridge-oob.php',
-			trailingslashit( WP_CONTENT_DIR ) . 'mcp-bridge-oob.php'
-		);
-		$copied['oob-lib'] = self::copy_dropin(
-			$root . 'dropins/mcp-bridge-oob-lib.php',
-			trailingslashit( WP_CONTENT_DIR ) . 'mcp-bridge-oob-lib.php'
+			trailingslashit( WP_CONTENT_DIR ) . 'fatal-error-handler.php',
+			(string) $store
 		);
 
-		$mu = trailingslashit( defined( 'WPMU_PLUGIN_DIR' ) ? WPMU_PLUGIN_DIR : WP_CONTENT_DIR . '/mu-plugins' );
+		$mu = self::mu_dir();
 		if ( ! is_dir( $mu ) ) {
 			wp_mkdir_p( $mu );
 		}
-		$copied['mu'] = self::copy_dropin(
+		$copied['mu'] = self::write_dropin(
 			$root . 'dropins/000-mcp-bridge-fatal.php',
-			$mu . '000-mcp-bridge-fatal.php'
+			$mu . '000-mcp-bridge-fatal.php',
+			(string) $store
 		);
 
 		$failed = array_filter(
@@ -113,36 +84,40 @@ class Ovp_Fatal {
 
 		return array(
 			'installed' => $copied,
-			'store'     => str_replace( WP_CONTENT_DIR, 'wp-content', $dir ),
+			'store'     => null === $store ? '' : basename( $store ),
 			'showing'   => self::is_showing(),
 		);
 	}
 
-	public static function write_oob_hash(): void {
-		$token = (string) get_option( OVP_FLEET_TOKEN_OPTION, '' );
-		if ( '' === $token ) {
-			return;
+	private static function mu_dir(): string {
+		return trailingslashit( defined( 'WPMU_PLUGIN_DIR' ) ? WPMU_PLUGIN_DIR : WP_CONTENT_DIR . '/mu-plugins' );
+	}
+
+	/** Up to 2.2.0: the disabled out-of-band files in wp-content, and the record, the flag and old token hashes below uploads/. */
+	private static function remove_old_files( ?string $store ): void {
+		foreach ( array( 'mcp-bridge-oob.php', 'mcp-bridge-oob-lib.php' ) as $leaf ) {
+			$path = trailingslashit( WP_CONTENT_DIR ) . $leaf;
+			if ( is_file( $path ) && self::is_ours( $path ) ) {
+				@unlink( $path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
+			}
 		}
-		$next = hash( 'sha256', $token );
-		$path = self::store_dir() . '/oob.sha256';
-		$cur  = is_readable( $path ) ? trim( (string) file_get_contents( $path ) ) : '';
-		if ( '' === $cur || ! hash_equals( $cur, $next ) ) {
-			file_put_contents( $path, $next );
+		$old = trailingslashit( WP_CONTENT_DIR ) . self::OLD_STORE;
+		if ( null !== $store && is_file( $old . '/show-fatals.flag' ) ) {
+			file_put_contents( $store . '/show-fatals.flag', '1' );
 		}
-		$hop = (string) get_option( OVP_FLEET_HOP_OPTION, '' );
-		if ( '' === $hop ) {
-			return;
-		}
-		$hop_next = hash( 'sha256', $hop );
-		$hop_path = self::store_dir() . '/oob-hop.sha256';
-		$hop_cur  = is_readable( $hop_path ) ? trim( (string) file_get_contents( $hop_path ) ) : '';
-		if ( '' === $hop_cur || ! hash_equals( $hop_cur, $hop_next ) ) {
-			file_put_contents( $hop_path, $hop_next );
+		foreach ( array( 'show-fatals.flag', 'fatal-latest.json', 'oob.sha256', 'oob-hop.sha256' ) as $leaf ) {
+			if ( is_file( $old . '/' . $leaf ) ) {
+				@unlink( $old . '/' . $leaf ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
+			}
 		}
 	}
 
 	public static function set_showing( bool $on ): void {
-		$flag = self::store_dir() . '/show-fatals.flag';
+		$dir = self::store_dir();
+		if ( null === $dir ) {
+			return;
+		}
+		$flag = $dir . '/show-fatals.flag';
 		if ( $on ) {
 			file_put_contents( $flag, '1' );
 			update_option( self::SHOW_OPT, '1', false );
@@ -155,16 +130,22 @@ class Ovp_Fatal {
 	}
 
 	public static function is_showing(): bool {
-		return is_file( self::store_dir() . '/show-fatals.flag' );
+		$dir = self::store_dir();
+		return null !== $dir && is_file( $dir . '/show-fatals.flag' );
 	}
 
 	public static function last_fatal(): ?array {
 		$path = self::store_dir() . '/fatal-latest.json';
-		if ( ! is_readable( $path ) ) {
+		if ( ! is_file( $path ) || ! is_readable( $path ) ) {
 			return null;
 		}
 		$decoded = json_decode( (string) file_get_contents( $path ), true );
-		return is_array( $decoded ) ? $decoded : null;
+		if ( ! is_array( $decoded ) ) {
+			return null;
+		}
+		// The message can quote a password or an e-mail address, and site-info serves this record at T0.
+		$decoded['message'] = Ovp_Errors::scrub( (string) ( $decoded['message'] ?? '' ) );
+		return $decoded;
 	}
 
 	/**
@@ -260,28 +241,22 @@ class Ovp_Fatal {
 		);
 	}
 
-	public static function remove_dropins(): void {
-		self::unlink_if_ours( trailingslashit( WP_CONTENT_DIR ) . 'fatal-error-handler.php' );
-		self::unlink_if_ours( trailingslashit( WP_CONTENT_DIR ) . 'mcp-bridge-oob.php' );
-		self::unlink_if_ours( trailingslashit( WP_CONTENT_DIR ) . 'mcp-bridge-oob-lib.php' );
-		$mu = trailingslashit( defined( 'WPMU_PLUGIN_DIR' ) ? WPMU_PLUGIN_DIR : WP_CONTENT_DIR . '/mu-plugins' );
-		self::unlink_if_ours( $mu . '000-mcp-bridge-fatal.php' );
-		$flag = self::store_dir() . '/show-fatals.flag';
-		if ( is_file( $flag ) ) {
-			unlink( $flag );
-		}
-		delete_option( self::SHOW_OPT );
-	}
-
-	private static function copy_dropin( string $src, string $dest ): string {
+	/** The drop-in with the data folder written into it. Renamed into place: a half-written one would stop every request. */
+	private static function write_dropin( string $src, string $dest, string $store ): string {
 		if ( ! is_readable( $src ) ) {
 			return 'missing-src';
 		}
 		if ( is_file( $dest ) && ! self::is_ours( $dest ) ) {
 			return 'skipped-foreign';
 		}
-		$ok = @copy( $src, $dest );
-		return $ok ? 'copied' : 'copy-failed';
+		$code = str_replace( "'@@OVP_STORE@@'", var_export( $store, true ), (string) file_get_contents( $src ) );
+		$tmp  = $dest . '.ovp-tmp';
+		if ( strlen( $code ) !== @file_put_contents( $tmp, $code ) || ! @rename( $tmp, $dest ) ) {
+			@unlink( $tmp );
+			return 'copy-failed';
+		}
+		OVP_Upload::opcache_invalidate( $dest );
+		return 'copied';
 	}
 
 	private static function is_ours( string $path ): bool {
@@ -290,11 +265,5 @@ class Ovp_Fatal {
 		}
 		$head = (string) file_get_contents( $path, false, null, 0, 800 );
 		return str_contains( $head, self::MARKER );
-	}
-
-	private static function unlink_if_ours( string $path ): void {
-		if ( is_file( $path ) && self::is_ours( $path ) ) {
-			unlink( $path );
-		}
 	}
 }

@@ -343,8 +343,8 @@ class Ovp_Module_Files extends Ovp_Module_Base {
 		if ( $size < 0 ) {
 			return $this->error( 'mcp_bridge_file_too_large', 'filesize overflow. Use 64-bit PHP for files >2GB.', 413 );
 		}
-		if ( 1 === preg_match( '/^wp-config[^\/]*\.php$/i', basename( $path ) ) ) {
-			return $this->read_wp_config( $path, $size );
+		if ( self::is_config_file( $path ) ) {
+			return $this->read_config( $path, $size );
 		}
 		$offset = max( 0, (int) ( $request->get_param( 'offset' ) ?: 0 ) );
 		$max    = Ovp_Chunk::max_bytes( $request->get_param( 'max_bytes' ), 512000 );
@@ -374,18 +374,45 @@ class Ovp_Module_Files extends Ovp_Module_Base {
 		);
 	}
 
+	/** wp-config.php, every copy of it (wp-config.php.bak, wp-config-old.txt, ...) and .env files. */
+	private static function is_config_file( string $path ): bool {
+		$base = strtolower( basename( $path ) );
+		return str_contains( $base, 'wp-config' ) || str_starts_with( $base, '.env' );
+	}
+
 	/**
-	 * wp-config is readable but secrets never leave: salts, DB password and any
-	 * *_SECRET/*_TOKEN/*_PASSWORD/*_API_KEY constant are masked.
+	 * Mask every value given to a secret-looking name in a wp-config (define, const, variable or array key) or .env
+	 * file (KEY=value), and the password inside a URL. A plain quoted value is replaced alone; anything else (an
+	 * expression, a concatenation, an unquoted value) is masked up to the end of the statement, or of the line in a
+	 * .env file. Returns null when the masking itself failed: the caller must then serve nothing.
 	 */
-	private function read_wp_config( string $path, int $size ): WP_REST_Response|WP_Error {
+	public static function mask_config( string $raw, bool $env ): ?string {
+		$ws     = $env ? '\h*+' : '\s*+';
+		$sep    = '(?>[\'"]' . $ws . ',|[\'"]?\]?' . $ws . '(?>=>|=))';
+		$name   = '(?<![A-Z0-9_])([A-Z0-9_]*(?:SECRET|TOKEN|PASS|PWD|KEY|SALT|DSN|CREDENTIAL)[A-Z0-9_]*' . $sep . $ws . ')';
+		$string = '\'(?:[^\'\\\\]|\\\\.)*+\'|"(?:[^"\\\\]|\\\\.)*+"';
+		$rest   = $env ? '[^\r\n\'"]++|[^\r\n]' : '[^;\'"]++|[^;]';
+		return preg_replace(
+			array(
+				'~' . $name . '(?:' . $string . ')(?=\s*[),;\]])~is',
+				'~' . $name . '(?!\'\*\*\*redacted)(?:' . $string . '|' . $rest . ')++~is',
+				'~(://[^\s/:@\'"]*:)[^\s@\'"]+@~',
+			),
+			array( "$1'" . OVP_Meta::REDACTED . "'", '$1' . OVP_Meta::REDACTED, '$1' . OVP_Meta::REDACTED . '@' ),
+			$raw
+		);
+	}
+
+	/** Config files are readable but secrets never leave, see mask_config(). */
+	private function read_config( string $path, int $size ): WP_REST_Response|WP_Error {
 		if ( $size > 65536 ) {
-			return $this->error( 'mcp_bridge_file_too_large', 'wp-config larger than 64KB is not served.', 413 );
+			return $this->error( 'mcp_bridge_file_too_large', 'A wp-config or .env file larger than 64KB is not served.', 413 );
 		}
 		$raw = (string) file_get_contents( $path );
-		$re  = '/(define\s*\(\s*[\'"](?:AUTH_KEY|SECURE_AUTH_KEY|LOGGED_IN_KEY|NONCE_KEY|AUTH_SALT|SECURE_AUTH_SALT|LOGGED_IN_SALT|NONCE_SALT|DB_PASSWORD|[A-Z0-9_]*(?:SECRET|TOKEN|API_KEY|PASSWORD)[A-Z0-9_]*)[\'"]\s*,\s*)(?:\'(?:[^\'\\\\]|\\\\.)*\'|"(?:[^"\\\\]|\\\\.)*")/i';
-		$out = preg_replace( $re, "$1'***redacted***'", $raw );
-		$out = is_string( $out ) ? $out : '';
+		$out = self::mask_config( $raw, str_starts_with( basename( $path ), '.' ) );
+		if ( null === $out ) {
+			return $this->error( 'mcp_bridge_read_failed', 'The secrets in this file could not be masked, so it is not served.', 502 );
+		}
 		return $this->success(
 			Ovp_Chunk::envelope(
 				array(
@@ -471,8 +498,8 @@ class Ovp_Module_Files extends Ovp_Module_Base {
 		if ( strlen( $content ) > 8 * 1024 * 1024 ) {
 			return $this->error( 'mcp_bridge_file_too_large', 'Per-request write cap is 8MB. Use files/upload/* for larger files.', 413 );
 		}
-		if ( 1 === preg_match( '/^wp-config[^\/]*\.php$/i', basename( $path ) ) && str_contains( $content, '***redacted***' ) ) {
-			return $this->error( 'ovp_redacted_content', 'Content contains the redaction marker from a wp-config read. Refusing to write masked secrets.', 400 );
+		if ( self::is_config_file( $path ) && str_contains( $content, OVP_Meta::REDACTED ) ) {
+			return $this->error( 'ovp_redacted_content', 'Content contains the redaction marker from a wp-config or .env read. Refusing to write masked secrets.', 400 );
 		}
 		if ( ! empty( $body['sha256'] ) && ! hash_equals( strtolower( (string) $body['sha256'] ), hash( 'sha256', $content ) ) ) {
 			return $this->error( 'ovp_upload_hash', 'sha256 mismatch.', 422 );
@@ -800,8 +827,8 @@ class Ovp_Module_Files extends Ovp_Module_Base {
 		$confirm = (bool) $request->get_param( 'confirm' );
 		[ $scope, $inner ] = $this->split_scope( $rel );
 		$il = strtolower( $inner );
-		if ( in_array( basename( $il ), array( '000-mcp-bridge-fatal.php', 'mcp-bridge-oob.php', 'mcp-bridge-oob-lib.php' ), true ) ) {
-			return $this->error( 'mcp_bridge_protected', 'Refusing to delete oob / 000-mcp-bridge-fatal. That removes the dead-site recovery path.', 403 );
+		if ( '000-mcp-bridge-fatal.php' === basename( $il ) ) {
+			return $this->error( 'mcp_bridge_protected', 'Refusing to delete 000-mcp-bridge-fatal.php. It records the last PHP fatal, which logs_php reads.', 403 );
 		}
 		if ( 'abspath' === $scope && in_array( $il, array( 'wp-config.php', 'wp-load.php', 'wp-settings.php', 'index.php' ), true ) && ! $confirm ) {
 			return $this->error( 'mcp_bridge_confirm_required', 'Deleting ABSPATH core files needs confirm=true.', 403 );
@@ -836,37 +863,26 @@ class Ovp_Module_Files extends Ovp_Module_Base {
 		}
 		if ( is_dir( $path ) ) {
 			// An empty folder holds nothing to lose: no backup (an empty zip would be pointless and fails to build).
-			$backup = self::dir_is_empty( $path ) ? null : OVP_Upload::backup_dir( $path, $rel );
-			if ( null === $backup && ! self::dir_is_empty( $path ) ) {
+			$backup = OVP_Upload::dir_is_empty( $path ) ? null : OVP_Upload::backup_dir( $path, $rel );
+			if ( null === $backup && ! OVP_Upload::dir_is_empty( $path ) ) {
 				return $this->error( 'ovp_backup_failed', 'A directory is never deleted without a backup, and the backup could not be taken (more than 20000 files or 256 MiB, ZipArchive missing, or the backup area is not writable). Delete smaller sub-folders, or free space and retry.', 409 );
 			}
 		} else {
 			$backup = is_file( $path ) ? OVP_Upload::backup_file( $path, $rel ) : null;
-			if ( $touches_self && null === $backup ) {
-				return $this->error( 'ovp_backup_failed', 'A file of the Overlord plugin is never deleted without a backup, and the backup could not be taken.', 409 );
+			if ( is_file( $path ) && null === $backup ) {
+				return $this->error( 'ovp_backup_failed', 'A file is never deleted without a backup, and the backup could not be taken (the file is not readable, the disk is full, or the backup area is not writable). Nothing was deleted.', 409 );
 			}
 		}
 		$fs->delete( $path, true );
+		clearstatcache();
+		if ( file_exists( $path ) || is_link( $path ) ) {
+			return new WP_Error( 'mcp_bridge_delete_failed', 'The path could not be deleted completely (file permissions?). It still exists; a part of a folder can be gone.', array( 'status' => 500, 'backup' => $backup ) );
+		}
 		$out = array( 'deleted' => $this->public_path( $path ), 'backup' => $backup );
 		if ( $touches_self ) {
 			$out['note'] = 'The Overlord plugin was removed from disk. Removing or replacing the plugin never touches site content (posts, pages, media, uploads) or users. The backup holds the removed files; the site needs the plugin re-installed to be managed by Fleet again.';
 		}
 		return $this->success( $out );
-	}
-
-	private static function dir_is_empty( string $dir ): bool {
-		$h = @opendir( $dir );
-		if ( false === $h ) {
-			return false;
-		}
-		while ( false !== ( $e = readdir( $h ) ) ) {
-			if ( '.' !== $e && '..' !== $e ) {
-				closedir( $h );
-				return false;
-			}
-		}
-		closedir( $h );
-		return true;
 	}
 
 	/** True when $path is inside the Overlord plugin folder, is that folder, or is a folder that contains it. */
@@ -936,8 +952,6 @@ class Ovp_Module_Files extends Ovp_Module_Base {
 		}
 		$blocked_root = array(
 			'fatal-error-handler.php',
-			'mcp-bridge-oob.php',
-			'mcp-bridge-oob-lib.php',
 			'object-cache.php',
 			'advanced-cache.php',
 			'db.php',

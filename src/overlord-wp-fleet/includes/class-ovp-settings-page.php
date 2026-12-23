@@ -29,8 +29,8 @@ class Ovp_Settings_Page {
 	public const TIER_LABELS = array(
 		0 => 'T0 Read only',
 		1 => 'T1 Safe edits (content and media; every change needs a two-step confirmation)',
-		2 => 'T2 Structural (plugins, themes, users, options, search-replace, ZIP uploads, database writes)',
-		3 => 'T3 Full control (raw SQL, read and write any file including this plugin, replace or delete this plugin, administrator login links)',
+		2 => 'T2 Structural (plugins, themes, users, options, search-replace, database writes)',
+		3 => 'T3 Full control (ZIP uploads, raw SQL, read and write any file including this plugin, replace or delete this plugin, administrator login links)',
 	);
 
 	/**
@@ -136,7 +136,7 @@ class Ovp_Settings_Page {
 					return $fail( self::pair_message( $res['code'] )[0] );
 				}
 				$hb            = $res['heartbeat'] ?? array();
-				$out['notice'] = sprintf( /* translators: %s: tier description */ __( 'Paired. You granted: %s. You can lower this, open or close a god window, or unpair below at any time.', 'overlord-wp-fleet' ), Ovp_Tiers::describe( Ovp_Tiers::cap_state()['cap'] ) )
+				$out['notice'] = sprintf( /* translators: %s: tier description */ __( 'Paired. You granted: %s. You can lower this or unpair below at any time.', 'overlord-wp-fleet' ), Ovp_Tiers::describe( Ovp_Tiers::cap_state()['cap'] ) )
 					. ( ! empty( $hb['ok'] ) ? ' ' . __( 'First heartbeat delivered.', 'overlord-wp-fleet' ) : ' ' . __( 'The first heartbeat could not be delivered yet; it will be retried automatically.', 'overlord-wp-fleet' ) );
 				return $out;
 
@@ -507,7 +507,7 @@ class Ovp_Settings_Page {
 		if ( Ovp_Tiers::cap_unset() ) {
 			echo '<div class="notice notice-warning inline"><p><strong>' . esc_html__( 'No cap is stored on this site.', 'overlord-wp-fleet' ) . '</strong> ' . esc_html( Ovp_Tiers::CAP_UNSET_TEXT ) . '</p></div>';
 		}
-		echo '<p>' . esc_html__( 'The master can never act above this cap. Pairing set it to the tier you approved. You can change it here at any time; lowering it here also stops the master from raising it back. The master itself can only lower it, or raise it back up to the tier you approved at pairing.', 'overlord-wp-fleet' ) . '</p>';
+		echo '<p>' . esc_html__( 'The master can never act above this cap. Pairing set it to the tier you approved. You can change it here at any time, and a cap you set here is final: the master can lower it but never raise it above your choice. Until you set it here, the master can raise it back to the tier you approved at pairing, and higher only when a person asked for it and confirmed it in the master.', 'overlord-wp-fleet' ) . ( $max >= 3 ? ' ' . esc_html__( 'Setting the cap here also closes an open god window.', 'overlord-wp-fleet' ) : '' ) . '</p>';
 		echo '<form method="post">';
 		wp_nonce_field( 'ovp_set_cap', 'ovp_cap_nonce' );
 		echo '<input type="hidden" name="ovp_action" value="set_cap"><input type="hidden" name="cap_op" value="cap">';
@@ -545,7 +545,7 @@ class Ovp_Settings_Page {
 		echo '<hr><form method="post">';
 		wp_nonce_field( 'ovp_set_cap', 'ovp_cap_nonce' );
 		echo '<input type="hidden" name="ovp_action" value="set_cap"><input type="hidden" name="cap_op" value="raise">';
-		echo '<p><label><input type="checkbox" name="allow_raise" value="1"' . checked( $s['raise'], true, false ) . '> ' . esc_html__( 'Allow the master to raise the cap back remotely, never above the tier you approved at pairing (the master can always lower it).', 'overlord-wp-fleet' ) . '</label></p>';
+		echo '<p><label><input type="checkbox" name="allow_raise" value="1"' . checked( $s['raise'], true, false ) . '> ' . esc_html__( 'Allow the master to raise the cap back remotely, up to the tier you approved at pairing or set above (the master can always lower it).', 'overlord-wp-fleet' ) . '</label></p>';
 		submit_button( __( 'Save', 'overlord-wp-fleet' ), 'secondary' );
 		echo '</form></div>';
 	}

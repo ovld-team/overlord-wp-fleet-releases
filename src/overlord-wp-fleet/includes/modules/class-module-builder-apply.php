@@ -1,7 +1,7 @@
 <?php
 /**
  * /mcp-bridge/v1/apply/* — the "close the loop" module. Accepts the exact artifacts
- * wordpress-mode already produces (outputs/<slug>/elementor.json content array,
+ * overlord-wordpress-engine already produces (outputs/<slug>/elementor.json content array,
  * gutenberg-content.html, wpbakery-content.txt, wxr.xml, sql/insert.sql) and applies
  * them directly to this site, instead of the human hand-importing a file.
  *
@@ -55,7 +55,8 @@ class Ovp_Module_Builder_Apply extends Ovp_Module_Base {
 	/**
 	 * Body: { post_id?, post_title, post_status?, post_type?, elementor_data
 	 * (raw `_elementor_data` JSON string — required when the tree has `__dynamic__` —
-	 * or a content array with no `__dynamic__`), elementor_version?, page_template? }
+	 * or a content array with no `__dynamic__`), elementor_version?, elementor_template_type?,
+	 * page_template? }
 	 *
 	 * Never `wp_json_encode` a tree that contains `__dynamic__` (kills tag bytes).
 	 * Never rewrite `_elementor_page_settings` (PHP serialize `hide_title=yes`).
@@ -95,18 +96,25 @@ class Ovp_Module_Builder_Apply extends Ovp_Module_Base {
 			return $this->error( 'mcp_bridge_upsert_failed', $post_id->get_error_message(), 400 );
 		}
 
-		$tier    = OVP_Meta::request_tier( $request );
-		$version = (string) ( $body['elementor_version'] ?? '4.2.0' );
-		$writes  = array(
-			'_elementor_data'          => $raw,
-			'_elementor_edit_mode'     => 'builder',
-			'_elementor_template_type' => (string) ( $body['elementor_template_type'] ?? 'wp-page' ),
-			'_elementor_version'       => $version,
+		$tier   = OVP_Meta::request_tier( $request );
+		$writes = array(
+			'_elementor_data'      => $raw,
+			'_elementor_edit_mode' => 'builder',
 		);
+		// An update keeps the template type and version it has unless the caller sends them: a header stays a header.
+		$type    = $body['elementor_template_type'] ?? ( $existing ? null : 'wp-page' );
+		$version = $body['elementor_version'] ?? ( ! $existing && defined( 'ELEMENTOR_VERSION' ) ? ELEMENTOR_VERSION : null );
+		if ( null !== $type ) {
+			$writes['_elementor_template_type'] = (string) $type;
+		}
+		if ( null !== $version ) {
+			$writes['_elementor_version'] = (string) $version;
+		}
 		if ( isset( $body['page_template'] ) ) {
 			$writes['_wp_page_template'] = (string) $body['page_template'];
 		}
 		$snapshots = array();
+		$warnings  = array();
 		foreach ( $writes as $key => $value ) {
 			$res = OVP_Meta::commit( 'post', $post_id, $key, $value, array( 'tier' => $tier ) );
 			if ( is_wp_error( $res ) ) {
@@ -118,6 +126,7 @@ class Ovp_Module_Builder_Apply extends Ovp_Module_Base {
 			if ( ! empty( $res['snapshot_id'] ) ) {
 				$snapshots[ $key ] = $res['snapshot_id'];
 			}
+			$warnings = array_merge( $warnings, (array) ( $res['warnings'] ?? array() ) );
 		}
 
 		// T1 tool: only THIS post's own caches are cleared (the front end must not keep the old layout), never a
@@ -126,7 +135,10 @@ class Ovp_Module_Builder_Apply extends Ovp_Module_Base {
 
 		$result = $this->applied_result( $post_id ) + array( 'snapshots' => $snapshots, 'cache' => $cache );
 		if ( ! defined( 'ELEMENTOR_VERSION' ) && ! class_exists( '\\Elementor\\Plugin' ) ) {
-			$result['warnings'] = array( 'Elementor is not active on this site: _elementor_data was saved but nothing will render it until Elementor is installed and active.' );
+			$warnings[] = 'Elementor is not active on this site: _elementor_data was saved but nothing will render it until Elementor is installed and active.';
+		}
+		if ( array() !== $warnings ) {
+			$result['warnings'] = $warnings;
 		}
 		return $this->success( $result );
 	}
@@ -145,7 +157,8 @@ class Ovp_Module_Builder_Apply extends Ovp_Module_Base {
 			return $report;
 		}
 		try {
-			foreach ( array( '_elementor_css', '_elementor_element_cache', '_elementor_page_assets' ) as $key ) {
+			OVP_Meta::adapters(); // Loads the adapter classes.
+			foreach ( OVP_Adapter_Elementor::CACHE_KEYS as $key ) {
 				delete_post_meta( $post_id, $key );
 			}
 			$cls = '\\Elementor\\Core\\Files\\CSS\\Post';
@@ -248,13 +261,21 @@ class Ovp_Module_Builder_Apply extends Ovp_Module_Base {
 		}
 
 		if ( isset( $body['page_template'] ) ) {
-			OVP_Meta::commit( 'post', $post_id, '_wp_page_template', (string) $body['page_template'], array( 'tier' => OVP_Meta::request_tier( $request ) ) );
+			$template = OVP_Meta::commit( 'post', $post_id, '_wp_page_template', (string) $body['page_template'], array( 'tier' => OVP_Meta::request_tier( $request ) ) );
 		}
 
 		$result = $this->applied_result( $post_id ) + array( 'snapshot_id' => $snapshot );
+		if ( isset( $template ) ) {
+			// The content is saved at this point, so a refused template is a warning next to its snapshot.
+			if ( is_wp_error( $template ) ) {
+				$result['warnings'][] = 'The content is saved, the page template is not: ' . $template->get_error_message();
+			} else {
+				$result['page_template_snapshot_id'] = $template['snapshot_id'] ?? null;
+			}
+		}
 		// D21: a silent success is misleading when the builder that renders this markup is absent.
 		if ( 'wpbakery' === $adapter && ! defined( 'WPB_VC_VERSION' ) && ! class_exists( 'Vc_Manager' ) ) {
-			$result['warnings'] = array( 'WPBakery Page Builder is not active on this site: the shortcodes were saved as post_content and will show as literal text until it is installed and active.' );
+			$result['warnings'][] = 'WPBakery Page Builder is not active on this site: the shortcodes were saved as post_content and will show as literal text until it is installed and active.';
 		}
 		return $this->success( $result );
 	}
@@ -316,22 +337,25 @@ class Ovp_Module_Builder_Apply extends Ovp_Module_Base {
 			$title        = (string) $item->title;
 			$content_node = $item->children( 'http://purl.org/rss/1.0/modules/content/' );
 			$content      = (string) ( $content_node->encoded ?? '' );
-			$status       = sanitize_key( (string) $wp_fields->status ) ?: 'publish';
+			$status       = sanitize_key( (string) $wp_fields->status );
 
 			$existing = get_page_by_path( $post_name, OBJECT, $post_type ?: 'page' );
 			$postarr  = array(
 				'post_title'   => $title,
 				'post_name'    => $post_name,
 				'post_content' => $content,
-				'post_status'  => $status,
 				'post_type'    => $post_type ?: 'page',
 			);
+			// An item without a status never publishes: a new post is a draft, an existing one keeps its status.
+			if ( '' !== $status || ! $existing ) {
+				$postarr['post_status'] = $status ?: 'draft';
+			}
 
 			if ( $existing ) {
 				$postarr['ID'] = $existing->ID;
-				$post_id       = wp_update_post( $postarr, true );
+				$post_id       = wp_update_post( wp_slash( $postarr ), true ); // Both core functions unslash.
 			} else {
-				$post_id = wp_insert_post( $postarr, true );
+				$post_id = wp_insert_post( wp_slash( $postarr ), true );
 			}
 
 			if ( is_wp_error( $post_id ) ) {
@@ -465,7 +489,7 @@ class Ovp_Module_Builder_Apply extends Ovp_Module_Base {
 			$postarr['post_title'] = wp_strip_all_tags( (string) ( $body['post_title'] ?? '' ) );
 		}
 		if ( ! $update || isset( $body['post_status'] ) ) {
-			$postarr['post_status'] = sanitize_key( (string) ( $body['post_status'] ?? 'publish' ) );
+			$postarr['post_status'] = sanitize_key( (string) ( $body['post_status'] ?? 'draft' ) );
 		}
 		if ( ! $update || isset( $body['post_type'] ) ) {
 			$postarr['post_type'] = sanitize_key( (string) ( $body['post_type'] ?? 'page' ) );
@@ -480,17 +504,23 @@ class Ovp_Module_Builder_Apply extends Ovp_Module_Base {
 
 		if ( $update ) {
 			$postarr['ID'] = (int) $body['post_id'];
-			return wp_update_post( $postarr, true );
+			return wp_update_post( wp_slash( $postarr ), true ); // Core unslashes: keep the caller's backslashes.
 		}
 
-		return wp_insert_post( $postarr, true );
+		return wp_insert_post( wp_slash( $postarr ), true );
 	}
 
 	private function applied_result( int $post_id ): array {
-		return array(
-			'post_id'   => $post_id,
-			'permalink' => get_permalink( $post_id ),
-			'edit_url'  => get_edit_post_link( $post_id, 'raw' ),
+		$status = (string) get_post_status( $post_id );
+		$result = array(
+			'post_id'     => $post_id,
+			'post_status' => $status,
+			'permalink'   => get_permalink( $post_id ),
+			'edit_url'    => get_edit_post_link( $post_id, 'raw' ),
 		);
+		if ( 'publish' !== $status ) {
+			$result['preview_url'] = (string) get_preview_post_link( $post_id ); // Opens for a logged-in editor only.
+		}
+		return $result;
 	}
 }

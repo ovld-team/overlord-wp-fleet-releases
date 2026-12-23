@@ -1,8 +1,9 @@
 <?php
 /**
  * WooCommerce adapter. Writes go through the product CRUD class when WooCommerce is
- * loaded (price lookups, transients and stock sync stay consistent); otherwise the raw
- * `_price`-family meta keys are written and kept in sync.
+ * loaded: it computes `_price` from the regular price, the sale price and the sale dates and keeps
+ * price lookups, transients and stock in sync. Without WooCommerce the raw meta keys are written
+ * and `_price` follows the same rule.
  *
  * @package Overlord_WP_Fleet
  * @license GPL-2.0-or-later
@@ -67,12 +68,12 @@ final class OVP_Adapter_WooCommerce extends OVP_Adapter {
 		$yn = array( 't' => 'enum', 'values' => array( 'yes', 'no' ) );
 		return array(
 			'_regular_price' => array( 't' => 'numeric', 'min' => 0 ),
-			'_sale_price'    => array( 't' => 'numeric', 'min' => 0 ),
+			'_sale_price'    => array( 't' => 'numeric', 'min' => 0, 'empty' => true ),
 			'_sku'           => array( 't' => 'string', 'max' => 100, 'line' => true ),
-			'_stock'         => array( 't' => 'numeric', 'min' => 0 ),
+			'_stock'         => array( 't' => 'numeric', 'min' => 0, 'empty' => true ),
 			'_manage_stock'  => $yn,
 			'_stock_status'  => array( 't' => 'enum', 'values' => array( 'instock', 'outofstock', 'onbackorder' ) ),
-			'_weight'        => array( 't' => 'numeric', 'min' => 0 ),
+			'_weight'        => array( 't' => 'numeric', 'min' => 0, 'empty' => true ),
 			'_virtual'       => $yn,
 			'_downloadable'  => $yn,
 			'_tax_status'    => array( 't' => 'enum', 'values' => array( 'taxable', 'shipping', 'none' ) ),
@@ -91,20 +92,33 @@ final class OVP_Adapter_WooCommerce extends OVP_Adapter {
 			return $res;
 		}
 		$actual = $this->resolve_key( $key );
-		$v      = $res['writes'][0]['value'];
-		if ( '_sale_price' === $actual && '' !== (string) $v && isset( $ctx['regular_price'] ) && (float) $v > (float) $ctx['regular_price'] ) {
-			return self::fail( 'ovp_adapter_invalid', '_sale_price must not exceed the regular price.' );
+		if ( ! in_array( $actual, array( '_regular_price', '_sale_price' ), true ) ) {
+			return $res;
 		}
-		if ( in_array( $actual, array( '_regular_price', '_sale_price' ), true ) ) {
-			// Keep the effective _price in step when no sale is active.
-			$sale    = '_sale_price' === $actual ? (string) $v : (string) ( $ctx['sale_price'] ?? '' );
-			$regular = '_regular_price' === $actual ? (string) $v : (string) ( $ctx['regular_price'] ?? '' );
-			if ( '_sale_price' === $actual && '' !== $sale && '' !== $regular && (float) $sale > (float) $regular ) {
-				return self::fail( 'ovp_adapter_invalid', '_sale_price must not exceed the regular price.' );
-			}
-			$res['writes'][] = array( 'key' => '_price', 'value' => '' !== $sale ? $sale : $regular );
+		$v       = (string) $res['writes'][0]['value'];
+		$sale    = '_sale_price' === $actual ? $v : (string) ( $ctx['sale_price'] ?? '' );
+		$regular = '_regular_price' === $actual ? $v : (string) ( $ctx['regular_price'] ?? '' );
+		if ( '' !== $sale && ( '' === $regular || (float) $sale >= (float) $regular ) ) {
+			return self::fail(
+				'ovp_adapter_invalid',
+				'_sale_price' === $actual
+					? '_sale_price must be below the regular price (' . ( '' === $regular ? 'not set' : $regular ) . "). Send '' to end the sale."
+					: '_regular_price must be above the sale price (' . $sale . '). Change the sale price first, or clear it with \'\'.'
+			);
+		}
+		if ( ! function_exists( 'wc_get_product' ) ) {
+			$now     = time();
+			$from    = (int) ( $ctx['sale_from'] ?? 0 );
+			$to      = (int) ( $ctx['sale_to'] ?? 0 );
+			$on_sale = '' !== $sale && $from <= $now && ( 0 === $to || $to >= $now );
+			$res['writes'][] = array( 'key' => '_price', 'value' => $on_sale ? $sale : $regular );
 		}
 		return $res;
+	}
+
+	/** Deleting one price must not take the other with it: an empty value ends the sale. */
+	public function plan_delete( string $type, int $id, string $key, array $ctx ): array {
+		return '_sale_price' === $this->resolve_key( $key ) ? $this->plan( $type, $id, $key, '', $ctx ) : parent::plan_delete( $type, $id, $key, $ctx );
 	}
 
 	public function custom_write( string $type, int $id, string $key, mixed $value ): ?bool {

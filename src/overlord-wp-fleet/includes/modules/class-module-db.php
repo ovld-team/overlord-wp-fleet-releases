@@ -96,9 +96,10 @@ class Ovp_Module_Db extends Ovp_Module_Base {
 		return is_wp_error( $res ) ? $res : $this->success( $res );
 	}
 
+	/** Body: { snapshot_id, force? (T3: restore although the rows changed after the write) }. */
 	public function rollback( WP_REST_Request $request ): WP_REST_Response|WP_Error {
 		$b   = (array) $request->get_json_params();
-		$res = OVP_Db::rollback( (string) ( $b['snapshot_id'] ?? '' ), $this->tier( $request ) );
+		$res = OVP_Db::rollback( (string) ( $b['snapshot_id'] ?? '' ), $this->tier( $request ), ! empty( $b['force'] ) );
 		return is_wp_error( $res ) ? $res : $this->success( $res );
 	}
 

@@ -1,96 +1,60 @@
 <?php
 /**
- * WordPress fatal-error-handler drop-in. Replaces WP_Fatal_Error_Handler.
+ * WordPress fatal-error-handler drop-in: records the last fatal, then WordPress handles it as always (recovery
+ * mail to the owner, pause of the broken extension in recovery mode, error page).
  * Marker: MCP_BRIDGE_FATAL_DROPIN
  *
- * Loaded from wp-settings.php before plugins. No plugin classes. Logs the
- * last fatal to uploads/mcp-bridge/fatal-latest.json. If show-fatals.flag
- * exists, prints the PHP error instead of the generic WP critical page.
+ * Loaded from wp-settings.php before plugins, so it uses no plugin class. Ovp_Fatal::install() writes the private
+ * data folder into STORE. If show-fatals.flag exists there, the page shows the PHP error.
  *
  * @package WP_MCP_Bridge
  * @license GPL-2.0-or-later
  */
 
-if ( ! defined( 'ABSPATH' ) ) {
-	return null;
+if ( ! defined( 'ABSPATH' ) || ! class_exists( 'WP_Fatal_Error_Handler' ) ) {
+	return null; // WordPress then uses its own handler.
 }
 
 if ( ! defined( 'MCP_BRIDGE_FATAL_DROPIN' ) ) {
-	define( 'MCP_BRIDGE_FATAL_DROPIN', '1.6.1' );
+	define( 'MCP_BRIDGE_FATAL_DROPIN', '2.0.0' );
 }
 
-final class MCP_Bridge_Fatal_Error_Handler {
+final class MCP_Bridge_Fatal_Error_Handler extends WP_Fatal_Error_Handler {
 
-	public function handle(): void {
-		if ( function_exists( 'error_get_last' ) ) {
-			$error = error_get_last();
-		} else {
-			return;
-		}
-		if ( ! is_array( $error ) ) {
-			return;
-		}
-		$types = array( E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR );
-		if ( ! in_array( (int) $error['type'], $types, true ) ) {
-			return;
-		}
+	private const STORE = '@@OVP_STORE@@';
 
-		$this->write_json( $error );
-		$show = is_file( WP_CONTENT_DIR . '/uploads/mcp-bridge/show-fatals.flag' );
-
-		if ( $show ) {
-			if ( ! headers_sent() ) {
-				header( 'HTTP/1.1 500 Internal Server Error' );
-				header( 'Content-Type: text/html; charset=utf-8' );
-			}
-			$msg  = (string) $error['message'];
-			$file = (string) $error['file'];
-			$line = (int) $error['line'];
-			echo '<!DOCTYPE html><html><head><meta charset="utf-8"><title>PHP fatal</title></head><body>';
-			echo '<h1>PHP fatal</h1><pre>';
-			echo htmlspecialchars( $msg . "\n" . $file . ':' . $line, ENT_QUOTES, 'UTF-8' );
-			echo '</pre></body></html>';
-			return;
-		}
-
-		if ( function_exists( 'wp_die' ) ) {
-			wp_die(
-				'There has been a critical error on this website.',
-				'',
-				array( 'response' => 500 )
+	public function handle() {
+		$error = error_get_last();
+		if ( is_array( $error ) && in_array( (int) $error['type'], array( E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR ), true ) && is_dir( self::STORE ) ) {
+			$row = array(
+				'time'    => gmdate( 'c' ),
+				'type'    => (int) $error['type'],
+				'message' => (string) $error['message'],
+				'file'    => (string) $error['file'],
+				'line'    => (int) $error['line'],
 			);
+			@file_put_contents( self::STORE . '/fatal-latest.json', (string) json_encode( $row, JSON_INVALID_UTF8_SUBSTITUTE ), LOCK_EX );
 		}
+		parent::handle();
 	}
 
 	/**
-	 * @param array<string, mixed> $error
+	 * @param array         $error   As from error_get_last().
+	 * @param true|WP_Error $handled Whether recovery mode handled the error.
 	 */
-	private function write_json( array $error ): void {
-		$dir = WP_CONTENT_DIR . '/uploads/mcp-bridge';
-		if ( ! is_dir( $dir ) ) {
-			@mkdir( $dir, 0755, true );
+	protected function display_error_template( $error, $handled ) {
+		if ( ! is_file( self::STORE . '/show-fatals.flag' ) ) {
+			parent::display_error_template( $error, $handled );
+			return;
 		}
-		$row = array(
-			'time'    => gmdate( 'c' ),
-			'type'    => (int) $error['type'],
-			'message' => (string) $error['message'],
-			'file'    => (string) $error['file'],
-			'line'    => (int) $error['line'],
-		);
-		@file_put_contents( $dir . '/fatal-latest.json', wp_json_encode_safe( $row ), LOCK_EX );
+		if ( ! headers_sent() ) {
+			http_response_code( 500 );
+			header( 'Content-Type: text/html; charset=utf-8' );
+		}
+		echo '<!DOCTYPE html><html><head><meta charset="utf-8"><title>PHP fatal</title></head><body><h1>PHP fatal</h1><pre>';
+		echo htmlspecialchars( $error['message'] . "\n" . $error['file'] . ':' . $error['line'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8' );
+		echo '</pre></body></html>';
 	}
-}
-
-/**
- * @param mixed $data
- */
-function wp_json_encode_safe( $data ): string {
-	if ( function_exists( 'wp_json_encode' ) ) {
-		$out = wp_json_encode( $data );
-		return is_string( $out ) ? $out : '{}';
-	}
-	$out = json_encode( $data );
-	return is_string( $out ) ? $out : '{}';
 }
 
 return new MCP_Bridge_Fatal_Error_Handler();

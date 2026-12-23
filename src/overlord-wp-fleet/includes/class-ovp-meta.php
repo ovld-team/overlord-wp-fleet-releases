@@ -182,7 +182,7 @@ final class OVP_Meta_Backend_WP implements OVP_Meta_Backend {
 /** File-backed snapshots taken before every write. */
 final class OVP_Meta_Snapshots {
 
-	private const TTL       = 604800;     // 7 days.
+	public const TTL        = 2592000;    // 30 days.
 	private const MAX_ONE   = 16777216;   // 16MB per snapshot.
 	private const MAX_TOTAL = 268435456;  // 256MB all snapshots.
 
@@ -208,11 +208,35 @@ final class OVP_Meta_Snapshots {
 			return new WP_Error( 'ovp_snapshot_too_large', 'Value too large to snapshot (16MB cap).', array( 'status' => 413 ) );
 		}
 		self::gc( strlen( $json ) );
-		if ( false === file_put_contents( $dir . '/' . $id . '.json', $json, LOCK_EX ) ) {
+		if ( ! self::put( $dir . '/' . $id . '.json', $json ) ) {
 			return new WP_Error( 'ovp_snapshot_failed', 'Cannot write snapshot.', array( 'status' => 500 ) );
 		}
-		@chmod( $dir . '/' . $id . '.json', 0600 );
 		return $id;
+	}
+
+	/** Whole file or nothing: a full disk must not leave a cut snapshot that looks like a good one. */
+	private static function put( string $path, string $json ): bool {
+		if ( strlen( $json ) !== @file_put_contents( $path . '.tmp', $json, LOCK_EX ) || ! @chmod( $path . '.tmp', 0600 ) || ! @rename( $path . '.tmp', $path ) ) {
+			@unlink( $path . '.tmp' );
+			return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Add fields to a stored snapshot, for a write whose result is known only afterwards. When this fails the snapshot
+	 * keeps its empty after-hash, and a rollback then needs force=true at T3.
+	 *
+	 * @param array<string, mixed> $fields
+	 */
+	public static function amend( string $id, array $fields ): bool {
+		$dir = self::dir();
+		$old = self::load( $id );
+		if ( ! is_string( $dir ) || ! is_array( $old ) ) {
+			return false;
+		}
+		$json = json_encode( self::enc( array_merge( $old, $fields ) ) );
+		return is_string( $json ) && self::put( $dir . '/' . $id . '.json', $json );
 	}
 
 	/** @return array<string, mixed>|WP_Error */
@@ -271,10 +295,37 @@ final class OVP_Meta_Snapshots {
 		}
 	}
 
+	/** Up to 2.2.0 the values before a sync, import or menu change were written below uploads/, which a web server may hand out. */
+	public static function adopt_public_files(): void {
+		$old = glob( WP_CONTENT_DIR . '/uploads/mcp-bridge/backups/*.jsonl' );
+		$dir = array() === $old || ! is_array( $old ) ? null : self::dir();
+		if ( ! is_string( $dir ) ) {
+			return;
+		}
+		foreach ( $old as $f ) {
+			$to = $dir . '/' . bin2hex( random_bytes( 16 ) ) . '-' . basename( $f );
+			if ( ! is_link( $f ) && @rename( $f, $to ) ) {
+				@chmod( $to, 0600 );
+				@touch( $to ); // The 30 days start now.
+			}
+		}
+	}
+
+	/** The daily cleanup. */
+	public static function daily(): void {
+		self::adopt_public_files();
+		self::gc();
+	}
+
 	public static function gc( int $incoming = 0 ): void {
 		$dir = self::dir();
 		if ( ! is_string( $dir ) ) {
 			return;
+		}
+		foreach ( array_merge( (array) glob( $dir . '/*.jsonl' ), (array) glob( $dir . '/*.tmp' ) ) as $f ) {
+			if ( time() - (int) @filemtime( $f ) > self::TTL ) {
+				@unlink( $f );
+			}
 		}
 		$files = glob( $dir . '/*.json' );
 		if ( ! is_array( $files ) ) {
@@ -734,6 +785,8 @@ final class OVP_Meta {
 			$s                    = self::backend()->get_raw( 'post', $id, '_sale_price' );
 			$ctx['regular_price'] = $r[0] ?? '';
 			$ctx['sale_price']    = $s[0] ?? '';
+			$ctx['sale_from']     = self::backend()->get_raw( 'post', $id, '_sale_price_dates_from' )[0] ?? '';
+			$ctx['sale_to']       = self::backend()->get_raw( 'post', $id, '_sale_price_dates_to' )[0] ?? '';
 		}
 		return $ctx;
 	}
@@ -943,18 +996,12 @@ final class OVP_Meta {
 		if ( $adapter instanceof WP_Error ) {
 			return $adapter;
 		}
-		if ( $delete ) {
-			$writes = array();
-			foreach ( $adapter->state_keys( $key, $ctx ) as $k ) {
-				$writes[] = array( 'key' => $k, 'value' => null, 'delete' => true );
-			}
-		} else {
-			$plan = $adapter->plan( $type, $id, $key, $value, $ctx );
-			if ( isset( $plan['error'] ) ) {
-				return self::err( (string) $plan['error'], (string) $plan['message'], 422 );
-			}
-			$writes = $plan['writes'];
+		$plan = $delete ? $adapter->plan_delete( $type, $id, $key, $ctx ) : $adapter->plan( $type, $id, $key, $value, $ctx );
+		if ( isset( $plan['error'] ) ) {
+			return self::err( (string) $plan['error'], (string) $plan['message'], 422 );
 		}
+		$writes   = $plan['writes'];
+		$warnings = (array) ( $plan['warnings'] ?? array() );
 		if ( array() === $writes || count( $writes ) > 8 ) {
 			return self::err( 'ovp_adapter_invalid', 'Adapter produced no usable writes.', 422 );
 		}
@@ -1004,7 +1051,7 @@ final class OVP_Meta {
 				$changed = true;
 			}
 		}
-		return compact( 'type', 'id', 'key', 'adapter', 'entries', 'current', 'change_hash', 'changed', 'hash_keys' );
+		return compact( 'type', 'id', 'key', 'adapter', 'entries', 'current', 'change_hash', 'changed', 'hash_keys', 'warnings' );
 	}
 
 	/** Minimal changed-region diff, capped, redacted for secret-looking keys. */
@@ -1075,7 +1122,7 @@ final class OVP_Meta {
 			'change_hash'   => $p['change_hash'],
 			'required_tier' => self::required_tier( ! empty( $opts['delete'] ) ? 'delete' : 'write', $type, $key ),
 			'diff'          => array_map( static fn( array $e ): array => self::diff_entry( $e, $may ), $p['entries'] ),
-		);
+		) + ( array() === $p['warnings'] ? array() : array( 'warnings' => $p['warnings'] ) );
 	}
 
 	/**
@@ -1133,6 +1180,7 @@ final class OVP_Meta {
 		}
 		$adapter = $p['adapter'];
 		$failed  = null;
+		$custom  = false;
 		foreach ( $p['entries'] as $e ) {
 			if ( null === $e['after'] ) {
 				self::backend()->delete( $type, $id, $e['key'] );
@@ -1148,8 +1196,10 @@ final class OVP_Meta {
 			$now = self::backend()->get_raw( $type, $id, $e['key'] );
 			// kses / register_meta sanitizers may legitimately normalize post_content and CRUD
 			// writers may normalize their fields: for those only require the value to exist.
+			$custom  = $custom || true === $done;
 			$lenient = true === $done || '@post_content' === $e['key'];
-			if ( $lenient ? array() === $now : ( ! isset( $now[0] ) || $now[0] !== $e['after'] ) ) {
+			$cleared = true === $done && '' === $e['after']; // WooCommerce deletes the row of an empty value.
+			if ( $lenient ? array() === $now && ! $cleared : ( ! isset( $now[0] ) || $now[0] !== $e['after'] ) ) {
 				$failed = $e['key'];
 				break;
 			}
@@ -1163,6 +1213,9 @@ final class OVP_Meta {
 		} catch ( \Throwable $t ) { // phpcs:ignore Generic.CodeAnalysis.EmptyStatement
 			unset( $t );
 		}
+		if ( $custom ) { // The stored form can differ from the planned one, and the rollback compares with this hash.
+			OVP_Meta_Snapshots::amend( $snap, array( 'after_hash' => self::hash_rows( self::read_rows( $type, $id, array_keys( $after_rows ) ) ) ) );
+		}
 		$new_hash = self::hash_rows( self::read_rows( $type, $id, $p['hash_keys'] ) );
 		return array(
 			'changed'     => true,
@@ -1173,7 +1226,7 @@ final class OVP_Meta {
 			'snapshot_id' => $snap,
 			'new_hash'    => $new_hash,
 			'keys_written'=> array_map( static fn( array $e ): string => $e['key'], $p['entries'] ),
-		);
+		) + ( array() === $p['warnings'] ? array() : array( 'warnings' => $p['warnings'] ) );
 	}
 
 	/** True when changing active_plugins / active_sitewide_plugins from $before to $after drops this plugin from the list. */
@@ -1201,11 +1254,42 @@ final class OVP_Meta {
 	/** @param array<int, array<string, mixed>> $entries */
 	private static function restore_entries( string $type, int $id, array $entries ): void {
 		foreach ( $entries as $e ) {
+			$old = ! empty( $e['existed'] ) && is_string( $e['raw'] ) ? $e['raw'] : '';
+			// Through the same writer as the change, so WooCommerce computes the price again.
+			$adapter = self::resolve_adapter( $type, (string) $e['key'], self::ctx( $type, $id, (string) $e['key'], array() ) );
+			try {
+				if ( $adapter instanceof OVP_Adapter && true === $adapter->custom_write( $type, $id, (string) $e['key'], $old ) ) {
+					continue;
+				}
+			} catch ( \Throwable $t ) { // The raw row below is then the restore.
+				unset( $t );
+			}
 			if ( ! empty( $e['existed'] ) && is_string( $e['raw'] ) ) {
 				self::backend()->set_raw( $type, $id, (string) $e['key'], $e['raw'] );
 			} else {
 				self::backend()->delete( $type, $id, (string) $e['key'] );
 			}
+		}
+	}
+
+	/**
+	 * Snapshot raw option rows before a write that does not go through commit(). No write without it; call
+	 * seal_options() after the write.
+	 *
+	 * @param array<int, string> $names
+	 */
+	public static function snapshot_options( array $names ): string|WP_Error {
+		$entries = array();
+		foreach ( self::read_rows( 'option', 0, $names ) as $k => $rows ) {
+			$entries[] = array( 'key' => (string) $k, 'existed' => isset( $rows[0] ), 'raw' => $rows[0] ?? null );
+		}
+		return OVP_Meta_Snapshots::save( array( 'type' => 'option', 'entity_id' => 0, 'key' => $names[0], 'entries' => $entries, 'after_hash' => '' ) );
+	}
+
+	public static function seal_options( string $snapshot_id ): void {
+		$s = OVP_Meta_Snapshots::load( $snapshot_id );
+		if ( is_array( $s ) ) {
+			OVP_Meta_Snapshots::amend( $snapshot_id, array( 'after_hash' => self::hash_rows( self::read_rows( 'option', 0, array_column( (array) $s['entries'], 'key' ) ) ) ) );
 		}
 	}
 
@@ -1220,6 +1304,12 @@ final class OVP_Meta {
 		$s = OVP_Meta_Snapshots::load( $snapshot_id );
 		if ( $s instanceof WP_Error ) {
 			return $s;
+		}
+		if ( 'change' === ( $s['kind'] ?? '' ) ) {
+			return Ovp_Change::rollback( $snapshot_id, $s, $opts );
+		}
+		if ( ! isset( $s['type'], $s['entries'] ) ) {
+			return self::err( 'ovp_snapshot_kind', 'This snapshot belongs to another rollback route (db/rollback).', 400 );
 		}
 		$type = (string) $s['type'];
 		$id   = (int) $s['entity_id'];

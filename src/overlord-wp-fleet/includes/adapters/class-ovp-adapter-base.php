@@ -5,7 +5,7 @@
  * meta writes. Reads never go through adapters except to pick state keys for hashing.
  *
  * plan() result:
- *   array( 'writes' => array( array( 'key' => string, 'value' => mixed ), ... ) )
+ *   array( 'writes' => array( array( 'key' => string, 'value' => mixed ), ... ), 'warnings'? => string[] )
  *   array( 'error' => string code, 'message' => string )
  *
  * @package Overlord_WP_Fleet
@@ -37,7 +37,7 @@ abstract class OVP_Adapter {
 
 	/**
 	 * Declarative validation: actual key => spec. Types: string(max,line), url, enum(values),
-	 * int(min,max), bool01, yesno, numeric(min), json, list_enum(values), any.
+	 * int(min,max), bool01, yesno, numeric(min, empty: '' clears the value), json, list_enum(values), any.
 	 *
 	 * @return array<string, array<string, mixed>>
 	 */
@@ -48,6 +48,16 @@ abstract class OVP_Adapter {
 	/** Max serialized/raw size accepted for one value. */
 	public function max_bytes(): int {
 		return 1048576;
+	}
+
+	/**
+	 * Writes that remove $key; {delete: true} deletes the row.
+	 *
+	 * @param array<string, mixed> $ctx
+	 * @return array<string, mixed> same shape as plan()
+	 */
+	public function plan_delete( string $type, int $id, string $key, array $ctx ): array {
+		return self::writes( array_map( static fn( string $k ): array => array( 'key' => $k, 'value' => null, 'delete' => true ), $this->state_keys( $key, $ctx ) ) );
 	}
 
 	/** Meta keys whose combined state forms the concurrency hash for $key. */
@@ -100,7 +110,7 @@ abstract class OVP_Adapter {
 		return self::writes( array( array( 'key' => $actual, 'value' => $res['value'] ) ) );
 	}
 
-	/** @param array<int, array{key:string,value:mixed}> $w */
+	/** @param array<int, array{key:string,value:mixed,delete?:bool}> $w */
 	protected static function writes( array $w ): array {
 		return array( 'writes' => $w );
 	}
@@ -175,6 +185,9 @@ abstract class OVP_Adapter {
 				}
 				return array( 'ok' => false, 'message' => 'expected yes/no' );
 			case 'numeric':
+				if ( '' === $v && ! empty( $spec['empty'] ) ) {
+					return array( 'ok' => true, 'value' => '' );
+				}
 				if ( ! is_int( $v ) && ! is_float( $v ) && ! ( is_string( $v ) && 1 === preg_match( '/^\d{1,12}(\.\d{1,6})?$/', $v ) ) ) {
 					return array( 'ok' => false, 'message' => 'expected non-negative decimal number' );
 				}

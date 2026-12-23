@@ -17,6 +17,9 @@ require_once __DIR__ . '/class-ovp-adapter-base.php';
 
 final class OVP_Adapter_Elementor extends OVP_Adapter {
 
+	/** Post meta Elementor derives from _elementor_data; stale after every write. */
+	public const CACHE_KEYS = array( '_elementor_css', '_elementor_element_cache', '_elementor_page_assets' );
+
 	public function id(): string {
 		return 'elementor';
 	}
@@ -86,13 +89,49 @@ final class OVP_Adapter_Elementor extends OVP_Adapter {
 		if ( null !== $bad ) {
 			return self::fail( 'ovp_adapter_invalid', $bad );
 		}
-		return self::writes( array( array( 'key' => '_elementor_data', 'value' => $raw ) ) );
+		$out     = self::writes( array( array( 'key' => '_elementor_data', 'value' => $raw ) ) );
+		$unknown = self::unknown_types( $tree );
+		if ( array() !== $unknown ) {
+			$out['warnings'] = array( 'Element types this site does not know were saved as sent and may not render: ' . implode( ', ', $unknown ) . '.' );
+		}
+		return $out;
+	}
+
+	/**
+	 * Element types in the tree that Elementor has not registered (atomic elements are named e-*; that
+	 * pattern is trusted only when Elementor is not loaded).
+	 *
+	 * @param array<mixed> $tree a tree validate_tree() accepted
+	 * @return string[]
+	 */
+	private static function unknown_types( array $tree ): array {
+		$known    = array( 'section', 'column', 'container', 'widget' );
+		$elements = class_exists( '\Elementor\Plugin' ) ? ( \Elementor\Plugin::$instance->elements_manager ?? null ) : null;
+		$loaded   = is_object( $elements ) && is_callable( array( $elements, 'get_element_types' ) );
+		if ( $loaded ) {
+			$known = array_merge( $known, array_keys( (array) $elements->get_element_types() ) );
+		}
+		$found = array();
+		$walk  = static function ( array $list ) use ( &$walk, &$found ): void {
+			foreach ( $list as $el ) {
+				$found[ (string) $el['elType'] ] = true;
+				$walk( (array) ( $el['elements'] ?? array() ) );
+			}
+		};
+		$walk( $tree );
+		return array_values(
+			array_filter(
+				array_map( 'strval', array_keys( $found ) ),
+				static fn( string $t ): bool => ! in_array( $t, $known, true ) && ( $loaded || 1 !== preg_match( '/^e-[a-z-]+$/', $t ) )
+			)
+		);
 	}
 
 	/**
 	 * Structural check of a decoded _elementor_data tree (D13). Returns the first problem or null.
-	 * elType must be section|column|container|widget, ids hex-ish, widgets carry a widgetType,
-	 * `elements` is a list, `settings` is an object (or an empty list).
+	 * elType must be a type name (an unregistered one is a warning, see unknown_types), ids hex-ish,
+	 * widgets carry a widgetType, `elements` is a list, `settings` is an object (or an empty list).
+	 * Nested widgets (tabs, accordion, carousel) hold containers, never a section, column or widget.
 	 *
 	 * @param array<mixed> $tree
 	 */
@@ -109,8 +148,8 @@ final class OVP_Adapter_Elementor extends OVP_Adapter {
 				return $at . ': element must be an object.';
 			}
 			$type = $el['elType'] ?? null;
-			if ( ! is_string( $type ) || ! in_array( $type, array( 'section', 'column', 'container', 'widget' ), true ) ) {
-				return $at . ': elType must be one of section, column, container, widget.';
+			if ( ! is_string( $type ) || 1 !== preg_match( '/^[a-z][a-z0-9_-]{0,63}$/', $type ) ) {
+				return $at . ': elType must be an element type name such as section, column, container, widget or e-flexbox.';
 			}
 			$id = $el['id'] ?? null;
 			if ( ! is_string( $id ) && ! is_int( $id ) ) {
@@ -129,8 +168,12 @@ final class OVP_Adapter_Elementor extends OVP_Adapter {
 				if ( ! is_array( $el['elements'] ) || ! array_is_list( $el['elements'] ) ) {
 					return $at . ': elements must be an array.';
 				}
-				if ( 'widget' === $type && array() !== $el['elements'] ) {
-					return $at . ': a widget cannot have child elements.';
+				if ( 'widget' === $type ) {
+					foreach ( $el['elements'] as $child ) {
+						if ( is_array( $child ) && in_array( $child['elType'] ?? null, array( 'section', 'column', 'widget' ), true ) ) {
+							return $at . ': the children of a widget must be containers.';
+						}
+					}
 				}
 				$bad = self::validate_tree( $el['elements'], $at . '.elements', $depth + 1 );
 				if ( null !== $bad ) {
@@ -156,7 +199,12 @@ final class OVP_Adapter_Elementor extends OVP_Adapter {
 
 	public function after_write( string $type, int $id, string $key, OVP_Meta_Backend $backend ): void {
 		try {
-			$backend->delete( 'post', $id, '_elementor_css' );
+			foreach ( self::CACHE_KEYS as $cache_key ) {
+				$backend->delete( 'post', $id, $cache_key );
+			}
+			if ( function_exists( 'clean_post_cache' ) ) {
+				clean_post_cache( $id );
+			}
 			if ( class_exists( '\Elementor\Core\Files\CSS\Post' ) ) {
 				\Elementor\Core\Files\CSS\Post::create( $id )->delete();
 			}

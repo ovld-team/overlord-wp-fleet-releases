@@ -51,12 +51,17 @@ class Ovp_Module_Cron extends Ovp_Module_Base {
 		// Only hooks that are currently scheduled, with their stored args. Anything else (arbitrary
 		// action hooks such as wp_ajax_* / admin_post_*, caller-chosen args) is T3.
 		$stored = null;
+		$single = null; // Timestamp of the chosen event when it is a single one.
+		$exact  = false;
 		$want   = array_key_exists( 'args', $body ) ? (array) $body['args'] : null;
-		foreach ( ( _get_cron_array() ?: array() ) as $hooks ) {
+		foreach ( ( _get_cron_array() ?: array() ) as $ts => $hooks ) {
 			foreach ( (array) ( $hooks[ $hook ] ?? array() ) as $event ) {
 				$eargs = (array) ( $event['args'] ?? array() );
-				if ( null === $stored || ( null !== $want && $eargs === $want ) ) {
+				$match = null !== $want && $eargs === $want;
+				if ( null === $stored || ( $match && ! $exact ) ) {
 					$stored = $eargs;
+					$single = empty( $event['schedule'] ) ? (int) $ts : null;
+					$exact  = $match;
 				}
 			}
 		}
@@ -67,9 +72,27 @@ class Ovp_Module_Cron extends Ovp_Module_Base {
 			$stored = (array) ( $body['args'] ?? array() );
 		}
 
-		do_action_ref_array( $hook, $stored );
+		if ( ! has_action( $hook ) ) {
+			return $this->error( 'ovp_cron_no_callback', 'Nothing listens to this hook in a REST request, so nothing would run. The schedule is unchanged.', 409 );
+		}
+		// As WP-Cron does: a single event leaves the schedule before it runs, so it cannot run a second time.
+		if ( null !== $single && true !== wp_unschedule_event( $single, $hook, $stored ) ) {
+			return $this->error( 'ovp_cron_unschedule_failed', 'The single event could not be removed from the schedule, so it was not run (WP-Cron may be running it now).', 409 );
+		}
 
-		return $this->success( array( 'ran' => $hook ) );
+		$level = ob_get_level();
+		ob_start(); // Output of a callback would damage the JSON answer.
+		try {
+			do_action_ref_array( $hook, $stored );
+		} catch ( \Throwable $e ) {
+			return $this->error( 'ovp_cron_failed', Ovp_Errors::scrub( 'A callback of ' . $hook . ' stopped with an error: ' . $e->getMessage() ) . ( null !== $single ? ' The single event was removed from the schedule before the run.' : '' ), 500 );
+		} finally {
+			while ( ob_get_level() > $level ) {
+				ob_end_clean();
+			}
+		}
+
+		return $this->success( array( 'ran' => $hook, 'unscheduled' => null !== $single ) );
 	}
 
 	public function delete_event( WP_REST_Request $request ): WP_REST_Response|WP_Error {

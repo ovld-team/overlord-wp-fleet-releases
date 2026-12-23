@@ -30,6 +30,32 @@ class Ovp_Module_Updates extends Ovp_Module_Base {
 		);
 	}
 
+	/**
+	 * Ask WordPress for updates now. WordPress skips a check within 12 hours of the last one, so its stored answers are
+	 * deleted first. It stores the new time before it knows the result: after a failed check the old answer is put back.
+	 *
+	 * @return list<string> the checks that failed (core, plugins, themes)
+	 */
+	private function refresh_updates(): array {
+		$failed = array();
+		foreach ( array(
+			'core'    => array( 'update_core', 'wp_version_check', 'updates' ),
+			'plugins' => array( 'update_plugins', 'wp_update_plugins', 'checked' ),
+			'themes'  => array( 'update_themes', 'wp_update_themes', 'checked' ),
+		) as $what => list( $name, $check, $filled ) ) {
+			$old = get_site_transient( $name );
+			delete_site_transient( $name );
+			$check();
+			$new = get_site_transient( $name );
+			if ( is_object( $new ) && ! empty( $new->$filled ) ) { // Set only by an answer of api.wordpress.org.
+				continue;
+			}
+			$failed[] = $what;
+			is_object( $old ) ? set_site_transient( $name, $old ) : delete_site_transient( $name );
+		}
+		return $failed;
+	}
+
 	public function get_updates( WP_REST_Request $request ): WP_REST_Response {
 		$refresh = (int) $request->get_param( 'refresh' );
 		if ( ! function_exists( 'get_plugins' ) ) {
@@ -38,11 +64,7 @@ class Ovp_Module_Updates extends Ovp_Module_Base {
 		if ( ! function_exists( 'wp_update_plugins' ) ) {
 			require_once ABSPATH . 'wp-admin/includes/update.php';
 		}
-		if ( $refresh > 0 ) {
-			wp_update_plugins();
-			wp_update_themes();
-			wp_version_check();
-		}
+		$failed = $refresh > 0 ? $this->refresh_updates() : array();
 
 		$all_plugins = get_plugins();
 		$auto_plugins = (array) get_site_option( 'auto_update_plugins', array() );
@@ -129,17 +151,23 @@ class Ovp_Module_Updates extends Ovp_Module_Base {
 		}
 		$core_available = version_compare( $latest, $current, '>' );
 
+		$times = array();
+		foreach ( array( 'core' => $core_t, 'plugins' => $plugin_t, 'themes' => $theme_t ) as $what => $t ) {
+			$times[ $what ] = is_object( $t ) && ! empty( $t->last_checked ) ? (int) $t->last_checked : null; // null: never checked.
+		}
+
 		return $this->success(
 			array(
-				'checked_at' => time(),
-				'core'       => array(
+				'last_checked'   => $times,
+				'refresh_failed' => $failed,
+				'core'           => array(
 					'current'          => $current,
 					'latest'           => $latest,
 					'update_available' => $core_available,
 				),
-				'plugins'    => $plugins,
-				'themes'     => $themes,
-				'counts'     => array(
+				'plugins'        => $plugins,
+				'themes'         => $themes,
+				'counts'         => array(
 					'core'    => $core_available ? 1 : 0,
 					'plugins' => $plugin_count,
 					'themes'  => $theme_count,

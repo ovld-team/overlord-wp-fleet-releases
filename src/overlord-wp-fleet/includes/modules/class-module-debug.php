@@ -19,6 +19,22 @@ class Ovp_Module_Debug extends Ovp_Module_Base {
 		$this->route( 'POST', 'debug/fatals', array( $this, 'set_fatals' ) );
 	}
 
+	private const MAX_LOG_LINES = 200;
+
+	/**
+	 * The last lines of a tail with credentials and e-mail addresses removed.
+	 *
+	 * @param array{path:string,size:int,offset:int,bytes:int,content:string} $tail
+	 * @return array<string, mixed>
+	 */
+	private function scrub_tail( array $tail ): array {
+		$lines           = array_slice( explode( "\n", rtrim( $tail['content'], "\r\n" ) ), -self::MAX_LOG_LINES );
+		$tail['content'] = implode( "\n", array_map( array( 'Ovp_Errors', 'scrub' ), $lines ) );
+		$tail['bytes']   = strlen( $tail['content'] );
+		$tail['lines']   = count( $lines );
+		return $tail;
+	}
+
 	public function php_logs( WP_REST_Request $request ): WP_REST_Response|WP_Error {
 		$tail_path = (string) $request->get_param( 'path' );
 		$bytes     = (int) ( $request->get_param( 'bytes' ) ?: 32000 );
@@ -39,13 +55,13 @@ class Ovp_Module_Debug extends Ovp_Module_Base {
 			if ( is_wp_error( $tail ) ) {
 				return $tail;
 			}
-			$payload['tail'] = $tail;
+			$payload['tail'] = $this->scrub_tail( $tail );
 		} else {
 			foreach ( Ovp_Fatal::candidate_logs() as $row ) {
 				if ( $row['exists'] && $row['bytes'] > 0 && ! str_ends_with( $row['path'], 'fatal-latest.json' ) ) {
 					$tail = Ovp_Fatal::tail_file( $row['path'], $bytes );
 					if ( ! is_wp_error( $tail ) ) {
-						$payload['tail'] = $tail;
+						$payload['tail'] = $this->scrub_tail( $tail );
 						break;
 					}
 				}

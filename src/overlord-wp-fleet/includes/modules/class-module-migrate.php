@@ -183,19 +183,18 @@ class Ovp_Module_Migrate extends Ovp_Module_Base {
 				$results[]        = $result;
 				continue;
 			}
-			$result['new_id']   = $applied['id'];
-			$result['snapshot'] = $applied['snapshot'];
-			$result['before']   = $applied['before_inline'];
+			$result['new_id']      = $applied['id'];
+			$result['snapshot_id'] = $applied['snapshot_id'];
+			$result['before']      = $applied['before_inline'];
 			$new_map[ (string) $plan['old_id'] ] = $applied['id'];
 			$results[]                          = $result;
 		}
 		return $this->success(
 			array(
-				'dry_run'  => $dry,
-				'batch'    => $opt['batch'],
-				'results'  => $results,
-				'id_map'   => $new_map,
-				'snapshot' => $dry ? null : 'uploads/mcp-bridge/backups/' . preg_replace( '/[^A-Za-z0-9_-]/', '', $opt['batch'] ) . '.jsonl',
+				'dry_run' => $dry,
+				'batch'   => $opt['batch'],
+				'results' => $results,
+				'id_map'  => $new_map,
 			)
 		);
 	}
@@ -489,20 +488,23 @@ class Ovp_Module_Migrate extends Ovp_Module_Base {
 	/**
 	 * @param array<string, mixed> $plan
 	 * @param array<string, mixed> $opt
-	 * @return array{id:int,snapshot:string,before_inline:mixed}|WP_Error
+	 * @return array{id:int,snapshot_id:string|null,before_inline:mixed}|WP_Error
 	 */
 	private function apply_plan( array $plan, array $opt ): array|WP_Error {
 		global $wpdb;
 		$fields    = $plan['fields'];
 		$target    = (int) $plan['target_id'];
-		$snapshot  = '';
+		$snapshot  = null;
 		$before_in = null;
 
 		if ( $target > 0 ) {
+			$snapshot = Ovp_Change::snapshot_posts( array( $target ), 'T2' );
+			if ( $snapshot instanceof WP_Error ) {
+				return $snapshot;
+			}
 			$before = Ovp_Migrate_Util::export_post( $target, array(), array( 'meta', 'terms' ) );
 			if ( null !== $before ) {
-				$snapshot = Ovp_Migrate_Util::snapshot_append( (string) $opt['batch'], array( 'kind' => 'post_before', 'id' => $target, 'old_id' => $plan['old_id'], 'data' => $before ) );
-				$len      = strlen( (string) wp_json_encode( $before ) );
+				$len = strlen( (string) wp_json_encode( $before ) );
 				if ( $len <= 200000 ) {
 					$before_in = $before;
 				}
@@ -621,7 +623,10 @@ class Ovp_Module_Migrate extends Ovp_Module_Base {
 			}
 			wp_set_object_terms( $new_id, $ids, (string) $tax, false );
 		}
-		return array( 'id' => $new_id, 'snapshot' => $snapshot, 'before_inline' => $before_in );
+		if ( null !== $snapshot ) {
+			Ovp_Change::seal_posts( $snapshot );
+		}
+		return array( 'id' => $new_id, 'snapshot_id' => $snapshot, 'before_inline' => $before_in );
 	}
 
 	/**
@@ -777,11 +782,18 @@ class Ovp_Module_Migrate extends Ovp_Module_Base {
 			);
 			if ( ! $dry ) {
 				if ( $existing instanceof WP_Term ) {
-					$snap = $this->export_menu( $existing );
-					Ovp_Migrate_Util::snapshot_append( $batch, array( 'kind' => 'menu_before', 'slug' => $slug, 'data' => $snap ) );
 					$menu_id = (int) $existing->term_id;
-					foreach ( wp_get_nav_menu_items( $menu_id, array( 'post_status' => 'any' ) ) ?: array() as $old_item ) {
-						wp_delete_post( (int) $old_item->ID, true );
+					$old_ids = array_map( static fn( $old_item ): int => (int) $old_item->ID, wp_get_nav_menu_items( $menu_id, array( 'post_status' => 'any' ) ) ?: array() );
+					$snap    = Ovp_Change::snapshot_posts( $old_ids, 'T2' );
+					if ( $snap instanceof WP_Error ) {
+						$row['action'] = 'error';
+						$row['error']  = $snap->get_error_message() . ' The menu was not changed.';
+						$report[]      = $row;
+						continue;
+					}
+					$row['snapshot_id'] = $snap;
+					foreach ( $old_ids as $old_item_id ) {
+						wp_delete_post( $old_item_id, true );
 					}
 				} else {
 					$created = wp_update_nav_menu_object( 0, array( 'menu-name' => (string) ( $menu['name'] ?? $slug ), 'description' => (string) ( $menu['description'] ?? '' ), 'slug' => $slug ) );
@@ -837,6 +849,9 @@ class Ovp_Module_Migrate extends Ovp_Module_Base {
 					break;
 				}
 				$pending = $left;
+			}
+			if ( isset( $row['snapshot_id'] ) ) {
+				Ovp_Change::seal_posts( $row['snapshot_id'], array_values( array_filter( $new_ids, static fn( int $n ): bool => $n > 0 ) ) );
 			}
 			$report[] = $row;
 		}

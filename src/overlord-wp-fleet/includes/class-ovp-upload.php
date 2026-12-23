@@ -151,6 +151,7 @@ final class OVP_Upload {
 		}
 		if ( get_option( 'ovp_stage_root', '' ) !== $dir ) {
 			update_option( 'ovp_stage_root', $dir, false );
+			delete_option( 'mcp_bridge_fatal_dropin' ); // Ovp_Fatal::ensure_installed() writes the new path into the drop-ins.
 		}
 	}
 
@@ -474,15 +475,6 @@ final class OVP_Upload {
 		if ( false === $sha || ( '' !== $expected_sha && ! hash_equals( $expected_sha, $sha ) ) ) {
 			return self::err( 'ovp_upload_hash', 'Source hash mismatch.', 422 );
 		}
-		$backup = null;
-		$mode   = 0644;
-		if ( is_file( $dest ) ) {
-			$perm = @fileperms( $dest );
-			if ( false !== $perm ) {
-				$mode = $perm & 0777;
-			}
-			$backup = self::backup_file( $dest, $rel );
-		}
 		$tmp = $dir . '/.ovp-tmp-' . bin2hex( random_bytes( 6 ) ) . '.tmp';
 		if ( ! @copy( $src, $tmp ) ) {
 			@unlink( $tmp );
@@ -492,6 +484,16 @@ final class OVP_Upload {
 		if ( false === $tmp_sha || ! hash_equals( $sha, $tmp_sha ) ) {
 			@unlink( $tmp );
 			return self::err( 'ovp_write_failed', 'Temp file verification failed.', 500 );
+		}
+		// Only now: the new backup can prune $src when that is an older backup of the same file.
+		$backup = null;
+		$mode   = 0644;
+		if ( is_file( $dest ) ) {
+			$perm = @fileperms( $dest );
+			if ( false !== $perm ) {
+				$mode = $perm & 0777;
+			}
+			$backup = self::backup_file( $dest, $rel );
 		}
 		@chmod( $tmp, $mode );
 		if ( ! @rename( $tmp, $dest ) ) {
@@ -679,9 +681,10 @@ final class OVP_Upload {
 	// -- Backups --------------------------------------------------------------------------
 
 	/**
-	 * Copy $path to backups/files/<key>/<ts>-<rand>.bak and keep N versions.
+	 * Copy $path to backups/files/<key>/<ts>-<rand>.bak and keep N versions. A copy with $keep_until (unix time) is
+	 * not one of the N and stays until then: a snapshot refers to it.
 	 */
-	public static function backup_file( string $path, string $rel ): ?string {
+	public static function backup_file( string $path, string $rel, int $keep_until = 0 ): ?string {
 		$root = self::sub_dir( 'backups/files' );
 		if ( $root instanceof WP_Error ) {
 			return null;
@@ -696,7 +699,12 @@ final class OVP_Upload {
 			return null;
 		}
 		@chmod( $dir . '/' . $name, 0600 );
-		@file_put_contents( $dir . '/' . $name . '.json', (string) json_encode( array( 'rel' => $rel, 'ts' => time(), 'sha256' => hash_file( 'sha256', $path ) ) ) );
+		$info = (string) json_encode( array( 'rel' => $rel, 'ts' => time(), 'sha256' => hash_file( 'sha256', $path ), 'keep_until' => $keep_until ) );
+		if ( strlen( $info ) !== @file_put_contents( $dir . '/' . $name . '.json', $info ) && $keep_until > 0 ) {
+			@unlink( $dir . '/' . $name );
+			@unlink( $dir . '/' . $name . '.json' );
+			return null;
+		}
 		self::prune( $dir, '.bak', (int) self::$cfg['keep_backups'] );
 		return 'files/' . $key . '/' . $name;
 	}
@@ -809,11 +817,21 @@ final class OVP_Upload {
 		return self::install_file_from( $src, $dest, $rel );
 	}
 
-	/** Keep the newest $keep entries (names sort by timestamp prefix) ending with $suffix. */
+	/** Keep the newest $keep entries (names sort by timestamp prefix) ending with $suffix, and those whose keep_until has not passed. */
 	private static function prune( string $dir, string $suffix, int $keep ): void {
 		$keep = max( 1, $keep );
 		$all  = glob( $dir . '/*' . $suffix );
 		if ( ! is_array( $all ) || count( $all ) <= $keep ) {
+			return;
+		}
+		$all = array_filter(
+			$all,
+			static function ( string $f ): bool {
+				$info = is_file( $f . '.json' ) ? json_decode( (string) file_get_contents( $f . '.json' ), true ) : null;
+				return (int) ( $info['keep_until'] ?? 0 ) < time();
+			}
+		);
+		if ( count( $all ) <= $keep ) {
 			return;
 		}
 		sort( $all, SORT_STRING );
@@ -828,6 +846,21 @@ final class OVP_Upload {
 	}
 
 	// -- Filesystem helpers -----------------------------------------------------------------
+
+	public static function dir_is_empty( string $dir ): bool {
+		$h = @opendir( $dir );
+		if ( false === $h ) {
+			return false;
+		}
+		while ( false !== ( $e = readdir( $h ) ) ) {
+			if ( '.' !== $e && '..' !== $e ) {
+				closedir( $h );
+				return false;
+			}
+		}
+		closedir( $h );
+		return true;
+	}
 
 	/** Recursive delete; never follows symlinks. */
 	public static function rrmdir( string $path ): void {
@@ -898,7 +931,7 @@ final class OVP_Upload {
 		return false;
 	}
 
-	private static function opcache_invalidate( string $file ): void {
+	public static function opcache_invalidate( string $file ): void {
 		if ( function_exists( 'opcache_invalidate' ) && 1 === preg_match( self::PHP_EXT_RE, $file ) ) {
 			@opcache_invalidate( $file, true );
 		}
@@ -1267,13 +1300,17 @@ final class OVP_Upload {
 	/**
 	 * Validate, unpack ($work must not exist yet) and swap a ZIP that is already on disk
 	 * (upload stage or a downloaded URL). Does NOT activate and does not delete $work.
+	 * With $only_slug a ZIP whose folder has another name is refused.
 	 *
 	 * @return array<string, mixed>|WP_Error
 	 */
-	public static function install_zip_file( string $zip, string $work, string $type, string $install_root, bool $allow_self = false ): array|WP_Error {
+	public static function install_zip_file( string $zip, string $work, string $type, string $install_root, bool $allow_self = false, ?string $only_slug = null ): array|WP_Error {
 		$un = self::unpack_zip( $zip, $work, $type, $allow_self );
 		if ( $un instanceof WP_Error ) {
 			return $un;
+		}
+		if ( null !== $only_slug && $only_slug !== $un['slug'] ) {
+			return self::err( 'ovp_update_folder', 'The ZIP holds the folder ' . $un['slug'] . ', not ' . $only_slug . '. Nothing was installed.', 409 );
 		}
 		$root = realpath( $install_root );
 		if ( false === $root || ! is_dir( $root ) ) {
@@ -1502,6 +1539,9 @@ final class OVP_Upload {
 			// Activation of a pre-existing copy: nothing to restore, only deactivate.
 			return true;
 		}
+		if ( null !== $backup && ! is_dir( $backup ) ) {
+			return false; // Without the previous copy the target stays: a broken plugin is better than none.
+		}
 		$parent = dirname( $target );
 		$rand   = bin2hex( random_bytes( 4 ) );
 		$failed = null;
@@ -1511,13 +1551,11 @@ final class OVP_Upload {
 				return false;
 			}
 		}
-		$ok = true;
-		if ( null !== $backup && is_dir( $backup ) ) {
-			$ok = self::move_dir( $backup, $target );
-			if ( ! $ok && null !== $failed ) {
+		if ( null !== $backup && ! self::move_dir( $backup, $target ) ) {
+			if ( null !== $failed ) {
 				@rename( $failed, $target );
-				return false;
 			}
+			return false;
 		}
 		if ( null !== $failed ) {
 			$froot = self::sub_dir( 'backups/failed' );
@@ -1528,7 +1566,7 @@ final class OVP_Upload {
 			}
 		}
 		self::opcache_invalidate_tree( $target );
-		return $ok;
+		return true;
 	}
 
 	// -- Guarded activation ---------------------------------------------------------------------
@@ -1547,7 +1585,8 @@ final class OVP_Upload {
 	 */
 	public static function activate_guarded( array $ctx, callable $activate, ?callable $probe = null, ?callable $deactivate = null, ?callable $fatal_since = null ): array {
 		$started = microtime( true );
-		$marker  = self::write_marker( $ctx );
+		// $lock stays open until the end: the lock on the marker tells recover_pending() that this process lives.
+		[ $marker, $lock ] = self::write_marker( $ctx );
 		$state   = new stdClass();
 		$state->done = false;
 
@@ -1568,13 +1607,16 @@ final class OVP_Upload {
 				}
 			}
 			$restored = self::restore_swap( $ctx );
+			if ( ! $restored ) {
+				$err['error_msg'] = rtrim( (string) ( $err['error_msg'] ?? '' ) ) . ' The previous copy could not be restored; the new files are still in place, not active.';
+			}
 			if ( null !== $marker ) {
 				@unlink( $marker );
 			}
 			return array_merge(
 				array(
 					'activated'   => false,
-					'rolled_back' => true,
+					'rolled_back' => $restored,
 					'restored'    => $restored,
 					'had_backup'  => ! empty( $ctx['backup'] ),
 				),
@@ -1583,7 +1625,7 @@ final class OVP_Upload {
 		};
 
 		register_shutdown_function(
-			static function () use ( $state, $rollback ): void {
+			static function () use ( $state, $rollback, $lock ): void {
 				if ( $state->done ) {
 					return;
 				}
@@ -1666,23 +1708,34 @@ final class OVP_Upload {
 		return $path;
 	}
 
-	/** @param array<string, mixed> $ctx */
-	private static function write_marker( array $ctx ): ?string {
+	/**
+	 * @param array<string, mixed> $ctx
+	 * @return array{?string, mixed} path and the locked file handle
+	 */
+	private static function write_marker( array $ctx ): array {
 		$dir = self::sub_dir( 'pending' );
 		if ( $dir instanceof WP_Error ) {
-			return null;
+			return array( null, null );
 		}
 		$path = $dir . '/act-' . bin2hex( random_bytes( 8 ) ) . '.json';
 		$ctx['started'] = time();
-		return false !== file_put_contents( $path, (string) json_encode( $ctx ), LOCK_EX ) ? $path : null;
+		$fh = @fopen( $path, 'xb' );
+		if ( false === $fh ) {
+			return array( null, null );
+		}
+		flock( $fh, LOCK_EX );
+		fwrite( $fh, (string) json_encode( $ctx ) );
+		fflush( $fh );
+		return array( $path, $fh );
 	}
 
 	/**
 	 * Finish rollbacks that a dead process could not (hard kill between fatal and
-	 * shutdown). Markers older than $min_age seconds are processed. Call on later requests.
+	 * shutdown). Markers older than $min_age seconds are processed, unless their activation still runs:
+	 * it holds a lock, which the system releases when the process ends. Call on later requests.
 	 *
 	 * @param null|callable(array):void $deactivate receives the marker ctx
-	 * @return int number of rollbacks performed
+	 * @return int number of previous copies that are back in place
 	 */
 	public static function recover_pending( ?callable $deactivate = null, int $min_age = 30 ): int {
 		$dir = self::sub_dir( 'pending' );
@@ -1695,9 +1748,19 @@ final class OVP_Upload {
 			if ( $age < $min_age ) {
 				continue;
 			}
-			$ctx = json_decode( (string) file_get_contents( $f ), true );
-			@unlink( $f );
-			if ( ! is_array( $ctx ) ) {
+			$fh = @fopen( $f, 'rb' );
+			if ( false === $fh ) {
+				continue;
+			}
+			$busy = 0;
+			if ( ! flock( $fh, LOCK_EX | LOCK_NB, $busy ) && 1 === $busy ) {
+				fclose( $fh );
+				continue;
+			}
+			$ctx  = json_decode( (string) stream_get_contents( $fh ), true );
+			$mine = @unlink( $f ); // False when the activation or another recovery finished it in the meantime.
+			fclose( $fh );
+			if ( ! $mine || ! is_array( $ctx ) ) {
 				continue;
 			}
 			if ( null !== $deactivate ) {
@@ -1707,8 +1770,9 @@ final class OVP_Upload {
 					unset( $e );
 				}
 			}
-			self::restore_swap( $ctx );
-			++$n;
+			if ( self::restore_swap( $ctx ) ) {
+				++$n;
+			}
 		}
 		return $n;
 	}

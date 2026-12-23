@@ -21,6 +21,12 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 	/** @var array<string, string> */
 	private array $order_sql = array();
 
+	/** @var array<int, array<string, mixed>> what this answer does not hold: table + row, or path, and reason */
+	private array $problems = array();
+
+	/** @var array<int, string> folders of wp-content that cannot be listed */
+	private array $closed_dirs = array();
+
 	public function register_routes(): void {
 		$this->route( 'GET', 'site/clone/plan', array( $this, 'plan' ) );
 		$this->route( 'GET', 'site/clone/sql', array( $this, 'sql' ) );
@@ -84,9 +90,9 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 				'file_count'         => count( $files ),
 				'file_bytes'         => array_sum( array_column( $files, 'size' ) ),
 				'excludes'           => $this->exclude_notes(),
-				'omitted_options'    => $this->secret_option_names(),
+				'omitted_options'    => array( 'ovp_*', '_ovp_*', 'mcp_bridge_*' ), // Ovp_Migrate_Util::PRIVATE_OPTIONS_SQL
 				'next'               => array(
-					'sql'   => 'GET site/clone/sql (cursor loop; CLI tools/clone-to-servbay.py)',
+					'sql'   => 'GET site/clone/sql (cursor loop; Fleet does it with backup_start, then backup_download)',
 					'files' => 'GET site/clone/files',
 					'rewire'=> 'After dest boots with WP_HOME=.dev: search_replace searches=[home_host] replace_host=dest_domain',
 				),
@@ -101,7 +107,8 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 			@set_time_limit( 20 );
 		}
 
-		$tables = $this->prefixed_tables();
+		$this->problems = array();
+		$tables         = $this->prefixed_tables();
 		if ( array() === $tables ) {
 			return $this->error( 'mcp_bridge_clone_empty', 'No prefixed tables.', 500 );
 		}
@@ -121,7 +128,7 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 		$sql   = '';
 		$start = microtime( true );
 		if ( 0 === $cur_off && $cur_table === $tables[0] && '' === (string) $request->get_param( 'cursor' ) ) {
-			$sql .= "-- mcp-bridge site clone\nSET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\n";
+			$sql .= "-- mcp-bridge site clone\nSET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\nSET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';\n";
 		}
 
 		$idx = array_search( $cur_table, $tables, true );
@@ -191,6 +198,8 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 					'bytes'    => strlen( $sql ),
 					'encoding' => 'base64',
 					'content'  => base64_encode( $sql ),
+					'complete' => array() === $this->problems,
+					'problems' => $this->problems,
 				),
 				$next
 			)
@@ -200,18 +209,21 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 	public function files( WP_REST_Request $request ): WP_REST_Response|WP_Error {
 		$include_uploads = ! array_key_exists( 'include_uploads', $request->get_query_params() )
 			|| $this->truthy( $request->get_param( 'include_uploads' ) );
+		$this->problems    = array();
 		$listed            = $this->collect_content_files( $include_uploads );
 		if ( $listed instanceof WP_Error ) {
 			return $listed;
 		}
 		$name = 'wp-content.zip';
-		if ( array() === $listed ) {
-			return $this->success( Ovp_Chunk::envelope( array( 'mode' => 'files', 'filename' => $name, 'files' => array() ), '' ) );
+		if ( '' === (string) $request->get_param( 'cursor' ) ) {
+			foreach ( $this->closed_dirs as $dir ) {
+				$this->problems[] = array( 'path' => $dir . '/', 'reason' => 'unreadable' );
+			}
 		}
 
 		$max_bytes = Ovp_Chunk::max_bytes( $request->get_param( 'max_bytes' ) );
 		$max_files = Ovp_Chunk::max_items( $request->get_param( 'max_files' ), Ovp_Chunk::DEFAULT_FILES );
-		[ $cur_path, $cur_off ] = $this->parse_file_cursor( (string) ( $request->get_param( 'cursor' ) ?: '' ) );
+		[ $cur_path, $cur_off, $cur_size ] = $this->parse_file_cursor( (string) ( $request->get_param( 'cursor' ) ?: '' ) );
 		if ( $cur_off < 0 ) {
 			return $this->error( 'mcp_bridge_invalid_payload', 'File cursor must be JSON {"p":path,"o":offset}.', 400 );
 		}
@@ -220,6 +232,9 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 		$used  = 0;
 		$next  = '';
 		$start = microtime( true );
+		if ( $cur_off > 0 && ! in_array( $cur_path, array_column( $listed, 'rel' ), true ) ) {
+			$this->problems[] = array( 'path' => $cur_path, 'reason' => 'changed_while_read' ); // Deleted between two pages.
+		}
 		foreach ( $listed as $row ) {
 			$rel  = $row['rel'];
 			$full = $row['full'];
@@ -228,28 +243,36 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 				continue;
 			}
 			$offset = ( $rel === $cur_path ) ? $cur_off : 0;
-			if ( $offset >= $size ) {
+			if ( $offset > 0 && $cur_size >= 0 && $cur_size !== $size ) {
+				$this->problems[] = array( 'path' => $rel, 'reason' => 'changed_while_read' );
+			}
+			if ( $offset > 0 && $offset >= $size ) {
 				continue;
 			}
 			$remain = $size - $offset;
 			if ( array() !== $out && ( $used + min( $remain, $max_bytes ) > $max_bytes || count( $out ) >= $max_files || ( microtime( true ) - $start ) > Ovp_Chunk::DEFAULT_SECONDS ) ) {
-				$next = $this->file_cursor( $rel, $offset );
+				$next = $this->file_cursor( $rel, $offset, $size );
 				break;
 			}
 			$take = min( $remain, $max_bytes - $used );
-			if ( $take < 1 ) {
-				$next = $this->file_cursor( $rel, $offset );
+			if ( $take < 1 && $size > 0 ) {
+				$next = $this->file_cursor( $rel, $offset, $size );
 				break;
 			}
-			$fh = fopen( $full, 'rb' );
+			$fh = @fopen( $full, 'rb' );
 			if ( false === $fh ) {
-				return $this->error( 'mcp_bridge_read_failed', 'Could not read ' . $rel, 502 );
+				$this->problems[] = array( 'path' => $rel, 'reason' => 'unreadable' );
+				continue;
 			}
 			if ( $offset > 0 ) {
 				fseek( $fh, $offset );
 			}
-			$raw = (string) fread( $fh, $take );
+			$raw = $take > 0 ? (string) stream_get_contents( $fh, $take ) : '';
 			fclose( $fh );
+			$short = strlen( $raw ) < $take;
+			if ( $short ) {
+				$this->problems[] = array( 'path' => $rel, 'reason' => 'changed_while_read' );
+			}
 			$out[]   = array(
 				'path'     => $rel,
 				'offset'   => $offset,
@@ -260,8 +283,8 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 			);
 			$used   += strlen( $raw );
 			$new_off = $offset + strlen( $raw );
-			if ( $new_off < $size ) {
-				$next = $this->file_cursor( $rel, $new_off );
+			if ( $new_off < $size && ! $short ) {
+				$next = $this->file_cursor( $rel, $new_off, $size );
 				break;
 			}
 		}
@@ -272,6 +295,8 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 					'mode'     => 'files',
 					'filename' => $name,
 					'files'    => $out,
+					'complete' => array() === $this->problems,
+					'problems' => $this->problems,
 				),
 				$next
 			)
@@ -317,10 +342,11 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 			}
 		}
 		if ( array() === $cols ) {
-			$first = $wpdb->get_row( 'SHOW COLUMNS FROM `' . $this->ident( $table ) . '`', ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
-			$col   = is_array( $first ) ? (string) ( $first['Field'] ?? '' ) : '';
-			if ( preg_match( '/^[A-Za-z0-9_]+$/', $col ) ) {
-				$cols[] = '`' . $col . '`';
+			// No primary key: only the order of all columns is the same on every page.
+			foreach ( (array) $wpdb->get_col( 'SHOW COLUMNS FROM `' . $this->ident( $table ) . '`' ) as $col ) { // phpcs:ignore WordPress.DB.PreparedSQL -- ident from allowlist.
+				if ( preg_match( '/^[A-Za-z0-9_]+$/', (string) $col ) ) {
+					$cols[] = '`' . $col . '`';
+				}
 			}
 		}
 		$sql = array() === $cols ? '' : 'ORDER BY ' . implode( ',', $cols ) . ' ';
@@ -331,37 +357,9 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 	private function ephemeral_where( string $table ): string {
 		global $wpdb;
 		if ( $table === $wpdb->options ) {
-			$skip = $this->secret_option_names();
-			$in   = array();
-			foreach ( $skip as $name ) {
-				$in[] = $wpdb->prepare( '%s', $name );
-			}
-			return 'WHERE option_name NOT LIKE \'_transient_%\' AND option_name NOT LIKE \'_site_transient_%\' AND option_name NOT IN (' . implode( ',', $in ) . ') ';
+			return 'WHERE option_name NOT LIKE \'_transient_%\' AND option_name NOT LIKE \'_site_transient_%\' AND ' . Ovp_Migrate_Util::PRIVATE_OPTIONS_SQL . ' ';
 		}
 		return '';
-	}
-
-	/**
-	 * @return list<string>
-	 */
-	private function secret_option_names(): array {
-		return array(
-			'mcp_bridge_token',
-			'mcp_bridge_hop',
-			'mcp_bridge_enroll',
-			'mcp_bridge_enroll_pending',
-			'mcp_bridge_request_log',
-			// 2.0: key store (wrapped secret + pinned master keys), tier cap, relay token, replay state.
-			'ovp_keystore',
-			'ovp_tier_cap',
-			'ovp_conn',
-			'ovp_pair_lock',
-			'ovp_heartbeat',
-			'ovp_request_log',
-			'ovp_error_log',
-			'ovp_legacy_detected',
-			'ovp_schema',
-		);
 	}
 
 	/**
@@ -380,7 +378,8 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 			if ( null === $val ) {
 				$vals[] = 'NULL';
 			} else {
-				$vals[] = "'" . $wpdb->_real_escape( (string) $val ) . "'";
+				// _real_escape() puts a placeholder hash in the place of every percent sign.
+				$vals[] = "'" . $wpdb->remove_placeholder_escape( $wpdb->_real_escape( (string) $val ) ) . "'";
 			}
 		}
 		if ( array() === $cols ) {
@@ -388,6 +387,7 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 		}
 		$line = 'INSERT INTO `' . $this->ident( $table ) . '` (' . implode( ',', $cols ) . ') VALUES (' . implode( ',', $vals ) . ");\n";
 		if ( strlen( $line ) > 4 * 1024 * 1024 ) {
+			$this->problems[] = array( 'table' => $table, 'row' => substr( (string) reset( $row ), 0, 100 ), 'reason' => 'row_over_4_mb' );
 			return '-- SKIP oversized row in `' . $this->ident( $table ) . "` (>" . '4MB). Use files/clone for blobs, never hex-CONCAT meta.' . "\n";
 		}
 		return $line;
@@ -413,21 +413,21 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 	}
 
 	/**
-	 * @return array{0: string, 1: int}
+	 * @return array{0: string, 1: int, 2: int} path, offset (-1: bad cursor), size of the file when its first bytes were sent (-1: not in the cursor)
 	 */
 	private function parse_file_cursor( string $cursor ): array {
 		if ( '' === $cursor ) {
-			return array( '', 0 );
+			return array( '', 0, -1 );
 		}
 		$decoded = json_decode( $cursor, true );
 		if ( ! is_array( $decoded ) || ! isset( $decoded['p'] ) || ! is_string( $decoded['p'] ) ) {
-			return array( '', -1 );
+			return array( '', -1, -1 );
 		}
-		return array( $decoded['p'], max( 0, (int) ( $decoded['o'] ?? 0 ) ) );
+		return array( $decoded['p'], max( 0, (int) ( $decoded['o'] ?? 0 ) ), (int) ( $decoded['s'] ?? -1 ) );
 	}
 
-	private function file_cursor( string $rel, int $offset ): string {
-		$encoded = wp_json_encode( array( 'p' => $rel, 'o' => $offset ) );
+	private function file_cursor( string $rel, int $offset, int $size ): string {
+		$encoded = wp_json_encode( array( 'p' => $rel, 'o' => $offset, 's' => $size ) );
 		return is_string( $encoded ) ? $encoded : '';
 	}
 
@@ -443,8 +443,17 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 		$bytes     = 0;
 		$max_bytes = 16 * 1024 * 1024 * 1024;
 		$max_files = 80000;
-		$iter      = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $root, FilesystemIterator::SKIP_DOTS ) );
+		$iter      = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $root, FilesystemIterator::SKIP_DOTS ), RecursiveIteratorIterator::SELF_FIRST, RecursiveIteratorIterator::CATCH_GET_CHILD );
+
+		$this->closed_dirs = array();
 		foreach ( $iter as $file ) {
+			if ( $file instanceof SplFileInfo && $file->isDir() && ! $file->isLink() && ! $file->isReadable() ) {
+				$rel = ltrim( str_replace( '\\', '/', substr( $file->getPathname(), strlen( $root ) ) ), '/' );
+				if ( ! $this->skip_rel( $rel . '/', $include_uploads ) ) {
+					$this->closed_dirs[] = $rel;
+				}
+				continue;
+			}
 			if ( ! $file instanceof SplFileInfo || ! $file->isFile() || $file->isLink() ) {
 				continue;
 			}
@@ -492,13 +501,14 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 			'upgrade-temp-backup/',
 			'uploads/wc-logs/',
 			'uploads/wc-status/',
-			'uploads/mcp-bridge/backups/',
-			'uploads/mcp-bridge/exports/',
 			'uploads/cache/',
 			'uploads/wflogs/',
 			'uploads/wp-rocket/',
 			'uploads/litespeed/',
 		);
+		foreach ( Ovp_Migrate_Util::PRIVATE_DIRS as $dir ) {
+			$prefixes[] = $dir . '/';
+		}
 		foreach ( $prefixes as $prefix ) {
 			if ( str_starts_with( $rel, $prefix ) || $rel === rtrim( $prefix, '/' ) ) {
 				return true;
@@ -521,9 +531,9 @@ class Ovp_Module_Site_Clone extends Ovp_Module_Base {
 		return array(
 			'wp-config.php / remote DB creds (never exported)',
 			'wp-admin + wp-includes (fresh core on dest)',
-			'cache/ upgrade/ logs / mcp-bridge backups',
-			'transients + mcp_bridge token/hop/enroll/log options + ovp_ key store, tier cap and connection options',
-			'per-request chunks only — 4GB files stream; SQL rows >4MB skipped',
+			'cache/ upgrade/ logs / ' . implode( ' ', Ovp_Migrate_Util::PRIVATE_DIRS ),
+			'transients + every ovp_* and mcp_bridge_* option (keys, tier cap, connection, mail settings)',
+			'per-request chunks only — 4GB files stream; SQL rows >4MB skipped and named in problems[] (complete: false)',
 		);
 	}
 

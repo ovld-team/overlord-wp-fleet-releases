@@ -143,7 +143,8 @@ class Ovp_Module_Content extends Ovp_Module_Base {
 			return $terms_plan;
 		}
 
-		$post_id = wp_insert_post( $postarr, true );
+		// wp_insert_post() and wp_update_post() unslash their input; without wp_slash() every backslash is lost.
+		$post_id = wp_insert_post( wp_slash( $postarr ), true );
 		if ( is_wp_error( $post_id ) ) {
 			return $this->error( 'mcp_bridge_insert_failed', $post_id->get_error_message(), 400 );
 		}
@@ -187,13 +188,19 @@ class Ovp_Module_Content extends Ovp_Module_Base {
 			}
 		}
 
-		$result = wp_update_post( $postarr, true );
+		// Validate terms first, as in create_post: an unknown tag or category changes nothing.
+		$terms_plan = $this->plan_terms( $body );
+		if ( $terms_plan instanceof WP_Error ) {
+			return $terms_plan;
+		}
+
+		$result = wp_update_post( wp_slash( $postarr ), true );
 		if ( is_wp_error( $result ) ) {
 			return $this->error( 'mcp_bridge_update_failed', $result->get_error_message(), 400 );
 		}
 
 		$meta_errors = $this->apply_meta( $post_id, (array) ( $body['meta'] ?? array() ), $request );
-		$terms_err   = $this->apply_terms( $post_id, $body );
+		$terms_err   = $this->apply_terms_plan( $post_id, $terms_plan );
 		if ( $terms_err instanceof WP_Error ) {
 			return $terms_err;
 		}
@@ -214,12 +221,14 @@ class Ovp_Module_Content extends Ovp_Module_Base {
 		$post_id = (int) $request->get_param( 'id' );
 		$force   = filter_var( $request->get_param( 'force' ), FILTER_VALIDATE_BOOLEAN );
 
-		$result = wp_delete_post( $post_id, $force );
+		// Without force, wp_delete_post() keeps only the types post and page in the trash and deletes every other type for good.
+		$result = $force ? wp_delete_post( $post_id, true ) : wp_trash_post( $post_id );
 		if ( ! $result ) {
-			return $this->error( 'mcp_bridge_delete_failed', 'Post not found or could not be deleted.', 400 );
+			return $this->error( 'mcp_bridge_delete_failed', 'Post not found, already in the trash (force deletes it for good), or could not be deleted.', 400 );
 		}
 
-		return $this->success( array( 'deleted' => $post_id, 'trashed' => ! $force ) );
+		// A site with EMPTY_TRASH_DAYS 0 has no trash: WordPress then deletes for good.
+		return $this->success( array( 'deleted' => $post_id, 'trashed' => ! $force && 'trash' === get_post_status( $post_id ) ) );
 	}
 
 	/**
@@ -333,7 +342,8 @@ class Ovp_Module_Content extends Ovp_Module_Base {
 
 	/**
 	 * Resolve every term reference in the body BEFORE anything is written (D11), so an unknown tag
-	 * or category fails the request with nothing created or half-updated.
+	 * or category fails the request with nothing created or half-updated. Empty `categories` lets
+	 * WordPress fall back to default_category.
 	 *
 	 * @param array<string, mixed> $body
 	 * @return array{category:?array<int,int>,post_tag:?array<int,int>,primary:?int,clear_primary:bool}|WP_Error
@@ -385,18 +395,6 @@ class Ovp_Module_Content extends Ovp_Module_Base {
 			update_post_meta( $post_id, '_yoast_wpseo_primary_category', (string) $plan['primary'] );
 		}
 		return null;
-	}
-
-	/**
-	 * Assign native taxonomies from MCP body keys. Empty `categories` lets WP fall back
-	 * to default_category. Unknown slugs/ids are a hard error so agents cannot silently
-	 * drop a recategorize.
-	 *
-	 * @param array<string, mixed> $body
-	 */
-	private function apply_terms( int $post_id, array $body ): ?WP_Error {
-		$plan = $this->plan_terms( $body );
-		return $plan instanceof WP_Error ? $plan : $this->apply_terms_plan( $post_id, $plan );
 	}
 
 	/**
@@ -485,25 +483,31 @@ class Ovp_Module_Content extends Ovp_Module_Base {
 		}
 		$query = new WP_Query( $args );
 
+		$media = array_map(
+			function ( WP_Post $p ): array {
+				$abs = (string) get_attached_file( $p->ID );
+				$rel = '';
+				if ( '' !== $abs && str_starts_with( $abs, WP_CONTENT_DIR ) ) {
+					$rel = ltrim( str_replace( WP_CONTENT_DIR, '', $abs ), '/\\' );
+				}
+				return array(
+					'id'       => $p->ID,
+					'title'    => $p->post_title,
+					'url'      => wp_get_attachment_url( $p->ID ),
+					'alt'      => get_post_meta( $p->ID, '_wp_attachment_image_alt', true ),
+					'filename' => $rel ? wp_basename( $rel ) : wp_basename( (string) wp_get_attachment_url( $p->ID ) ),
+					'file'     => $rel,
+					'mime'     => $p->post_mime_type,
+				);
+			},
+			$query->posts
+		);
+
 		return $this->success(
-			array_map(
-				function ( WP_Post $p ): array {
-					$abs = (string) get_attached_file( $p->ID );
-					$rel = '';
-					if ( '' !== $abs && str_starts_with( $abs, WP_CONTENT_DIR ) ) {
-						$rel = ltrim( str_replace( WP_CONTENT_DIR, '', $abs ), '/\\' );
-					}
-					return array(
-						'id'       => $p->ID,
-						'title'    => $p->post_title,
-						'url'      => wp_get_attachment_url( $p->ID ),
-						'alt'      => get_post_meta( $p->ID, '_wp_attachment_image_alt', true ),
-						'filename' => $rel ? wp_basename( $rel ) : wp_basename( (string) wp_get_attachment_url( $p->ID ) ),
-						'file'     => $rel,
-						'mime'     => $p->post_mime_type,
-					);
-				},
-				$query->posts
+			array(
+				'media'     => $media,
+				'total'     => (int) $query->found_posts,
+				'next_page' => $args['paged'] < (int) $query->max_num_pages ? $args['paged'] + 1 : null,
 			)
 		);
 	}
@@ -601,18 +605,6 @@ class Ovp_Module_Content extends Ovp_Module_Base {
 			if ( is_wp_error( $err ) ) {
 				return $err;
 			}
-			if ( $skip ) {
-				$existing = $this->attachment_by_basename( $filename );
-				if ( $existing ) {
-					return $this->success(
-						array(
-							'id'      => $existing,
-							'url'     => wp_get_attachment_url( $existing ),
-							'skipped' => true,
-						)
-					);
-				}
-			}
 			$tmp = wp_tempnam( $filename );
 			if ( ! is_string( $tmp ) || false === file_put_contents( $tmp, $raw ) ) {
 				return $this->error( 'mcp_bridge_write_failed', 'Could not stage upload.', 502 );
@@ -628,18 +620,6 @@ class Ovp_Module_Content extends Ovp_Module_Base {
 			$err = $this->assert_safe_media_name( $filename );
 			if ( is_wp_error( $err ) ) {
 				return $err;
-			}
-			if ( $skip ) {
-				$existing = $this->attachment_by_basename( $filename );
-				if ( $existing ) {
-					return $this->success(
-						array(
-							'id'      => $existing,
-							'url'     => wp_get_attachment_url( $existing ),
-							'skipped' => true,
-						)
-					);
-				}
 			}
 			$downloaded = Ovp_Net::with_safe_http(
 				static function () use ( $url ) {
@@ -657,6 +637,30 @@ class Ovp_Module_Content extends Ovp_Module_Base {
 			}
 		} else {
 			return $this->error( 'mcp_bridge_invalid_media', 'Provide url or content+filename.', 400 );
+		}
+
+		$others = array();
+		if ( $skip ) {
+			$sha    = (string) hash_file( 'sha256', $tmp );
+			$others = $this->attachments_by_basename( $filename );
+			// Another month folder would accept the used name, so other bytes get a name of their own.
+			$unique = pathinfo( $filename, PATHINFO_FILENAME ) . '-' . substr( $sha, 0, 8 ) . '.' . pathinfo( $filename, PATHINFO_EXTENSION );
+			foreach ( array_merge( $others, $this->attachments_by_basename( $unique ) ) as $other ) {
+				$file = wp_get_original_image_path( $other ) ?: get_attached_file( $other );
+				if ( is_string( $file ) && is_file( $file ) && hash_file( 'sha256', $file ) === $sha ) {
+					@unlink( $tmp );
+					return $this->success(
+						array(
+							'id'      => $other,
+							'url'     => wp_get_attachment_url( $other ),
+							'skipped' => true,
+						)
+					);
+				}
+			}
+			if ( array() !== $others ) {
+				$filename = $unique;
+			}
 		}
 
 		$file_array = array(
@@ -692,7 +696,7 @@ class Ovp_Module_Content extends Ovp_Module_Base {
 				'id'      => $attachment_id,
 				'url'     => wp_get_attachment_url( $attachment_id ),
 				'skipped' => false,
-			)
+			) + ( array() === $others ? array() : array( 'note' => 'The media library already has a file with this name and other content (attachment ' . implode( ', ', $others ) . '), so this file was stored as ' . $filename . '.' ) )
 		);
 	}
 
@@ -705,23 +709,21 @@ class Ovp_Module_Content extends Ovp_Module_Base {
 		return true;
 	}
 
-	private function attachment_by_basename( string $basename ): ?int {
+	/** @return array<int, int> newest first; core stores a very large image as name-scaled.jpg */
+	private function attachments_by_basename( string $basename ): array {
 		global $wpdb;
-		$id = $wpdb->get_var(
+		$scaled = pathinfo( $basename, PATHINFO_FILENAME ) . '-scaled.' . pathinfo( $basename, PATHINFO_EXTENSION );
+		$ids    = $wpdb->get_col(
 			$wpdb->prepare(
-				"SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = '_wp_attached_file' AND (meta_value = %s OR meta_value LIKE %s) ORDER BY post_id DESC LIMIT 1",
+				"SELECT m.post_id FROM {$wpdb->postmeta} m JOIN {$wpdb->posts} p ON p.ID = m.post_id AND p.post_type = 'attachment'
+				WHERE m.meta_key = '_wp_attached_file' AND (m.meta_value IN (%s, %s) OR m.meta_value LIKE %s OR m.meta_value LIKE %s) ORDER BY m.post_id DESC LIMIT 50",
 				$basename,
-				'%/' . $wpdb->esc_like( $basename )
+				$scaled,
+				'%/' . $wpdb->esc_like( $basename ),
+				'%/' . $wpdb->esc_like( $scaled )
 			)
 		);
-		if ( ! $id ) {
-			return null;
-		}
-		$post = get_post( (int) $id );
-		if ( ! $post || 'attachment' !== $post->post_type ) {
-			return null;
-		}
-		return (int) $id;
+		return array_map( 'intval', $ids );
 	}
 
 	public function rename_media( WP_REST_Request $request ): WP_REST_Response|WP_Error {
@@ -889,37 +891,123 @@ class Ovp_Module_Content extends Ovp_Module_Base {
 		);
 	}
 
+	/**
+	 * Body: name (new menu) or menu_id (add to that menu), items[], location (theme location slug).
+	 * Item: title, url (link) or object_id (post or term), type custom|post_type|taxonomy, parent (0-based
+	 * position of an earlier item in items) or parent_item_id (an item the menu already has).
+	 */
 	public function create_menu( WP_REST_Request $request ): WP_REST_Response|WP_Error {
 		$gate = $this->gate( $request );
 		if ( null !== $gate ) {
 			return $gate;
 		}
-		$body = (array) $request->get_json_params();
-		$name = sanitize_text_field( (string) ( $body['name'] ?? '' ) );
+		$body     = (array) $request->get_json_params();
+		$name     = sanitize_text_field( $this->str( $body['name'] ?? '' ) );
+		$menu_id  = (int) ( $body['menu_id'] ?? 0 );
+		$location = $this->str( $body['location'] ?? '' );
 
-		if ( '' === $name ) {
-			return $this->error( 'mcp_bridge_invalid_menu', 'Provide a "name".', 400 );
+		if ( '' !== $location && ! isset( get_registered_nav_menus()[ $location ] ) ) {
+			return $this->error( 'mcp_bridge_invalid_menu', 'The active theme has no menu location "' . $location . '". Locations: ' . ( implode( ', ', array_keys( get_registered_nav_menus() ) ) ?: 'none' ) . '.', 400 );
+		}
+		if ( $menu_id > 0 ) {
+			if ( ! wp_get_nav_menu_object( $menu_id ) ) {
+				return $this->error( 'mcp_bridge_not_found', 'Menu not found.', 404 );
+			}
+		} elseif ( '' === $name ) {
+			return $this->error( 'mcp_bridge_invalid_menu', 'Provide a "name" for a new menu, or "menu_id" to add items to an existing one.', 400 );
+		} else {
+			$menu_id = wp_update_nav_menu_object( 0, array( 'menu-name' => wp_slash( $name ) ) );
+			if ( is_wp_error( $menu_id ) ) {
+				return $this->error( 'mcp_bridge_menu_failed', $menu_id->get_error_message(), 400 );
+			}
 		}
 
-		$menu_id = wp_update_nav_menu_object( 0, array( 'menu-name' => $name ) );
-		if ( is_wp_error( $menu_id ) ) {
-			return $this->error( 'mcp_bridge_menu_failed', $menu_id->get_error_message(), 400 );
+		$existing = array_map( 'intval', wp_list_pluck( wp_get_nav_menu_items( $menu_id, array( 'post_status' => 'publish,draft' ) ) ?: array(), 'ID' ) );
+		$ids      = array(); // Position in items => id of the created menu item.
+		$results  = array();
+		foreach ( array_values( (array) ( $body['items'] ?? array() ) ) as $i => $item ) {
+			$args = $this->menu_item_args( (array) $item, $ids, $existing );
+			$id   = is_string( $args ) ? $args : wp_update_nav_menu_item( $menu_id, 0, $args );
+			if ( is_wp_error( $id ) ) {
+				$id = $id->get_error_message();
+			}
+			if ( is_int( $id ) && $id > 0 ) {
+				$ids[ $i ] = $id;
+				$results[] = array( 'index' => $i, 'ok' => true, 'id' => $id );
+			} else {
+				$results[] = array( 'index' => $i, 'ok' => false, 'error' => is_string( $id ) ? $id : 'WordPress did not create the item.' );
+			}
+		}
+		if ( '' !== $location ) {
+			$set              = (array) get_theme_mod( 'nav_menu_locations', array() );
+			$set[ $location ] = $menu_id;
+			set_theme_mod( 'nav_menu_locations', $set );
 		}
 
-		foreach ( (array) ( $body['items'] ?? array() ) as $item ) {
-			wp_update_nav_menu_item(
-				$menu_id,
-				0,
-				array(
-					'menu-item-title'     => sanitize_text_field( (string) ( $item['title'] ?? '' ) ),
-					'menu-item-url'       => sanitize_url( (string) ( $item['url'] ?? '' ) ),
-					'menu-item-object-id' => (int) ( $item['object_id'] ?? 0 ),
-					'menu-item-type'      => sanitize_key( (string) ( $item['type'] ?? 'custom' ) ),
-					'menu-item-status'    => 'publish',
-				)
-			);
-		}
+		return $this->success(
+			array(
+				'id'       => $menu_id,
+				'location' => $location,
+				'items'    => $results,
+				'failed'   => count( $results ) - count( $ids ),
+			)
+		);
+	}
 
-		return $this->success( array( 'id' => $menu_id ) );
+	/**
+	 * Arguments for wp_update_nav_menu_item(), or the reason why the item cannot be created.
+	 *
+	 * @param array<string, mixed> $item
+	 * @param array<int, int>      $ids      items created by this call
+	 * @param array<int, int>      $existing items the menu had before
+	 * @return array<string, mixed>|string
+	 */
+	private function menu_item_args( array $item, array $ids, array $existing ): array|string {
+		$object_id = (int) ( $item['object_id'] ?? 0 );
+		$type      = $this->str( $item['type'] ?? '' );
+		$args      = array(
+			'menu-item-title'  => wp_slash( sanitize_text_field( $this->str( $item['title'] ?? '' ) ) ),
+			'menu-item-type'   => '' !== $type ? $type : ( $object_id > 0 ? 'post_type' : 'custom' ),
+			'menu-item-status' => 'publish',
+		);
+		// Without the object type WordPress treats the item as invalid and leaves it out of the menu.
+		switch ( $args['menu-item-type'] ) {
+			case 'custom':
+				$args['menu-item-url'] = sanitize_url( $this->str( $item['url'] ?? '' ) );
+				if ( '' === $args['menu-item-url'] ) {
+					return 'A custom item needs a url. For a page, post or term send object_id and type post_type or taxonomy.';
+				}
+				break;
+			case 'post_type':
+				$post = $object_id > 0 ? get_post( $object_id ) : null;
+				if ( ! $post instanceof WP_Post || 'trash' === $post->post_status ) {
+					return 'No post or page has the id ' . $object_id . '.';
+				}
+				$args['menu-item-object'] = $post->post_type;
+				break;
+			case 'taxonomy':
+				$term = $object_id > 0 ? get_term( $object_id ) : null;
+				if ( ! $term instanceof WP_Term ) {
+					return 'No term has the id ' . $object_id . '.';
+				}
+				$args['menu-item-object'] = $term->taxonomy;
+				break;
+			default:
+				return 'type must be custom, post_type or taxonomy.';
+		}
+		$args['menu-item-object-id'] = $object_id;
+
+		if ( isset( $item['parent'] ) ) {
+			if ( ! isset( $ids[ (int) $item['parent'] ] ) ) {
+				return 'parent must be the 0-based position of an earlier item that was created.';
+			}
+			$args['menu-item-parent-id'] = $ids[ (int) $item['parent'] ];
+		} elseif ( isset( $item['parent_item_id'] ) ) {
+			if ( ! in_array( (int) $item['parent_item_id'], $existing, true ) ) {
+				return 'parent_item_id is not an item of this menu.';
+			}
+			$args['menu-item-parent-id'] = (int) $item['parent_item_id'];
+		}
+		return $args;
 	}
 }

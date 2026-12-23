@@ -373,14 +373,26 @@ final class Ovp_Keys {
 
 	/* ---------- plugin key rotation ---------- */
 
-	/** @return array{kid:string,pub:string} raw pub of the proposed key. */
+	/**
+	 * The key to propose. A key that was staged before and never acknowledged is proposed again: the master may have
+	 * accepted it already (its answer got lost), and it accepts a repeat of the same proposal only.
+	 *
+	 * @return array{kid:string,pub:string} raw pub of the proposed key.
+	 */
 	public static function stage_next_plugin_key(): array {
 		Ovp_Proto::require_sodium();
 		$d = self::load();
 		if ( ! self::is_bound() ) {
 			throw new RuntimeException( 'not_bound' );
 		}
-		$n   = (int) substr( (string) $d['plugin']['kid'], 1 ) + 1;
+		$n      = (int) substr( (string) $d['plugin']['kid'], 1 ) + 1;
+		$staged = $d['plugin_next'] ?? null;
+		if ( is_array( $staged ) && 'p' . $n === ( $staged['kid'] ?? '' ) ) {
+			$raw = Ovp_Proto::b64d( (string) ( $staged['pub'] ?? '' ) );
+			if ( null !== $raw && 32 === strlen( $raw ) ) {
+				return array( 'kid' => 'p' . $n, 'pub' => $raw );
+			}
+		}
 		$kp  = sodium_crypto_sign_keypair();
 		$sk  = sodium_crypto_sign_secretkey( $kp );
 		$pub = sodium_crypto_sign_publickey( $kp );

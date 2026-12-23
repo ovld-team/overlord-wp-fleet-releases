@@ -115,4 +115,30 @@ abstract class Ovp_Module_Base {
 	protected function error( string $code, string $message, int $status = 400 ): WP_Error {
 		return new WP_Error( $code, $message, array( 'status' => $status ) );
 	}
+
+	/**
+	 * Loopback health check of the front page and the plugin REST namespace. A transport
+	 * error (loopback blocked) is inconclusive, not a failure.
+	 *
+	 * @param-out string $state
+	 * @return array<string, mixed>|null error info when unhealthy
+	 */
+	protected function health_probe( string &$state ): ?array {
+		$urls = array( home_url( '/' ), rest_url( ( defined( 'OVP_FLEET_REST_NAMESPACE' ) ? (string) OVP_FLEET_REST_NAMESPACE : 'ovp/v1' ) . '/site-info' ) );
+		$ok   = 0;
+		foreach ( $urls as $u ) {
+			$r = wp_remote_get( $u, array( 'timeout' => 10, 'redirection' => 0, 'sslverify' => true, 'headers' => array( 'Cache-Control' => 'no-cache' ), 'user-agent' => 'ovp-health-probe' ) );
+			if ( is_wp_error( $r ) ) {
+				continue;
+			}
+			++$ok;
+			$code = (int) wp_remote_retrieve_response_code( $r );
+			if ( $code >= 500 ) {
+				$state = 'failed';
+				return array( 'error_msg' => 'Health probe got HTTP ' . $code . ' from ' . wp_parse_url( $u, PHP_URL_PATH ), 'error_file' => '', 'error_line' => 0 );
+			}
+		}
+		$state = $ok > 0 ? 'ok' : 'inconclusive';
+		return null;
+	}
 }

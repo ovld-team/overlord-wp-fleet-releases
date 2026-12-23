@@ -1,8 +1,8 @@
 <?php
 /**
- * Live page-builder + theme/plugin catalog so wordpress-mode can design against
+ * Live page-builder + theme/plugin catalog so overlord-wordpress-engine can design against
  * whatever is actually installed on this site (Elementor widgets, Gutenberg blocks,
- * WPBakery shortcodes, plus presence of Bricks / Beaver / Divi / Oxygen).
+ * WPBakery shortcodes).
  *
  * @package Overlord_WP_Fleet
  * @license GPL-2.0-or-later
@@ -134,10 +134,6 @@ class Ovp_Module_Catalog extends Ovp_Module_Base {
 	private function detect_builders(): array {
 		$elementor = $this->elementor_present();
 		$wpbakery  = $this->wpbakery_present();
-		$bricks    = defined( 'BRICKS_VERSION' ) || class_exists( '\Bricks\Elements' );
-		$beaver    = class_exists( 'FLBuilder' );
-		$divi      = defined( 'ET_BUILDER_VERSION' ) || class_exists( 'ET_Builder_Element' );
-		$oxygen    = defined( 'CT_VERSION' );
 
 		$elementor_count = $elementor ? count( $this->elementor_widgets( false ) ) : 0;
 		$gutenberg_count = count( $this->gutenberg_blocks( false ) );
@@ -147,10 +143,6 @@ class Ovp_Module_Catalog extends Ovp_Module_Base {
 			$this->builder_row( 'elementor', $elementor, defined( 'ELEMENTOR_VERSION' ) ? (string) ELEMENTOR_VERSION : '', $elementor_count, 'widgets' ),
 			$this->builder_row( 'gutenberg', true, (string) get_bloginfo( 'version' ), $gutenberg_count, 'blocks' ),
 			$this->builder_row( 'wpbakery', $wpbakery, defined( 'WPB_VC_VERSION' ) ? (string) WPB_VC_VERSION : '', $wpbakery_count, 'shortcodes' ),
-			$this->builder_row( 'bricks', $bricks, defined( 'BRICKS_VERSION' ) ? (string) BRICKS_VERSION : '', 0, 'elements' ),
-			$this->builder_row( 'beaver', $beaver, defined( 'FL_BUILDER_VERSION' ) ? (string) FL_BUILDER_VERSION : '', 0, 'modules' ),
-			$this->builder_row( 'divi', $divi, defined( 'ET_BUILDER_VERSION' ) ? (string) ET_BUILDER_VERSION : '', 0, 'modules' ),
-			$this->builder_row( 'oxygen', $oxygen, defined( 'CT_VERSION' ) ? (string) CT_VERSION : '', 0, 'elements' ),
 		);
 	}
 

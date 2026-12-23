@@ -155,6 +155,41 @@ class Ovp_Module_Media_Push extends Ovp_Module_Base {
 			@unlink( $part );
 			return $this->error( 'mcp_bridge_path_jail', 'Target directory escapes uploads.', 400 );
 		}
+		// No byte is replaced or deleted without a copy, and an attachment is not repointed without its old state.
+		global $wpdb;
+		$replace = 'replace_file' === $mode && empty( $body['file_only'] );
+		$before  = array();
+		$copies  = array();
+		$snap    = null;
+		if ( $replace ) {
+			$before = array(
+				'attached_file' => (string) get_post_meta( $attachment_id, '_wp_attached_file', true ),
+				'metadata_raw'  => $wpdb->get_var( $wpdb->prepare( "SELECT meta_value FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key = '_wp_attachment_metadata' LIMIT 1", $attachment_id ) ),
+				'mime'          => (string) get_post_field( 'post_mime_type', $attachment_id ),
+				'guid'          => (string) get_post_field( 'guid', $attachment_id ),
+			);
+		}
+		$touched = $replace ? array_merge( array( $rel ), $this->files_of( $before ) ) : ( 'replace_file' === $mode || ! empty( $body['overwrite'] ) ? array( $rel ) : array() );
+		foreach ( array_unique( $touched ) as $t ) {
+			$path = $base . '/' . $t;
+			$hash = is_file( $path ) ? hash_file( 'sha256', $path ) : null;
+			if ( null === $hash || ( $t === $rel && $hash === $actual ) ) {
+				continue;
+			}
+			$copy = $replace ? Ovp_Change::copy_file( $path, 'uploads/' . $t ) : OVP_Upload::backup_file( $path, 'uploads/' . $t );
+			if ( null === $copy ) {
+				@unlink( $part );
+				return $this->error( 'ovp_backup_failed', 'Could not keep a copy of ' . $t . ', so nothing was replaced.', 409 );
+			}
+			$copies[ $t ] = array( 'id' => $copy, 'sha256' => $hash );
+		}
+		if ( $replace ) {
+			$snap = Ovp_Change::snapshot_posts( array( $attachment_id ), 'T2' );
+			if ( $snap instanceof WP_Error ) {
+				@unlink( $part );
+				return $snap;
+			}
+		}
 		if ( is_file( $final ) ) {
 			$same = hash_file( 'sha256', $final ) === $actual;
 			if ( $same ) {
@@ -167,7 +202,8 @@ class Ovp_Module_Media_Push extends Ovp_Module_Base {
 				if ( ! @rename( $part, $final ) ) {
 					return $this->error( 'mcp_bridge_write_failed', 'Could not move file into place.', 500 );
 				}
-				$result['file'] = 'overwritten';
+				$result['file']   = 'overwritten';
+				$result['backup'] = $copies[ $rel ]['id'] ?? null;
 			}
 		} else {
 			if ( ! @rename( $part, $final ) ) {
@@ -215,14 +251,6 @@ class Ovp_Module_Media_Push extends Ovp_Module_Base {
 		}
 
 		// replace_file.
-		global $wpdb;
-		$before = array(
-			'attached_file' => (string) get_post_meta( $attachment_id, '_wp_attached_file', true ),
-			'metadata_raw'  => $wpdb->get_var( $wpdb->prepare( "SELECT meta_value FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key = '_wp_attachment_metadata' LIMIT 1", $attachment_id ) ),
-			'mime'          => (string) get_post_field( 'post_mime_type', $attachment_id ),
-			'guid'          => (string) get_post_field( 'guid', $attachment_id ),
-		);
-		Ovp_Migrate_Util::snapshot_append( 'media-' . gmdate( 'Ymd' ), array( 'kind' => 'attachment_before', 'id' => $attachment_id, 'data' => $before ) );
 		update_attached_file( $attachment_id, $final );
 		$mime = wp_check_filetype( basename( $final ) );
 		$wpdb->update(
@@ -240,7 +268,21 @@ class Ovp_Module_Media_Push extends Ovp_Module_Base {
 		if ( ! empty( $body['delete_old'] ) && '' !== $before['attached_file'] && $before['attached_file'] !== $rel ) {
 			$result['deleted_old'] = $this->delete_old_files( $base, $before );
 		}
+		$files = array();
+		if ( 'created' === $result['file'] ) {
+			$files[] = array( 'path' => $final, 'rel' => 'uploads/' . $rel, 'backup' => null, 'after' => $actual );
+		}
+		foreach ( $copies as $t => $copy ) {
+			$path = $base . '/' . $t;
+			clearstatcache( true, $path );
+			$now = is_file( $path ) ? hash_file( 'sha256', $path ) : null;
+			if ( $now !== $copy['sha256'] ) {
+				$files[] = array( 'path' => $path, 'rel' => 'uploads/' . $t, 'backup' => $copy['id'], 'after' => $now );
+			}
+		}
+		Ovp_Change::seal_posts( (string) $snap, array(), $files );
 		$result['attachment_id'] = $attachment_id;
+		$result['snapshot_id']   = $snap;
 		$result['before']        = $before;
 		$result['url']           = wp_get_attachment_url( $attachment_id );
 		return $this->success( $result );
@@ -300,11 +342,12 @@ class Ovp_Module_Media_Push extends Ovp_Module_Base {
 	}
 
 	/**
+	 * The original and the size files of an attachment, relative to the uploads folder.
+	 *
 	 * @param array<string, mixed> $before
 	 * @return array<int, string>
 	 */
-	private function delete_old_files( string $base, array $before ): array {
-		$gone = array();
+	private function files_of( array $before ): array {
 		$old  = (string) $before['attached_file'];
 		$dir  = dirname( $old );
 		$raw  = $before['metadata_raw'];
@@ -317,10 +360,16 @@ class Ovp_Module_Media_Push extends Ovp_Module_Base {
 				}
 			}
 		}
-		foreach ( array_unique( $list ) as $rel ) {
-			if ( ! preg_match( '#^\d{4}/\d{2}/[A-Za-z0-9][A-Za-z0-9._-]*$#', $rel ) ) {
-				continue;
-			}
+		return array_values( array_filter( array_unique( $list ), static fn( string $rel ): bool => 1 === preg_match( '#^\d{4}/\d{2}/[A-Za-z0-9][A-Za-z0-9._-]*$#', $rel ) ) );
+	}
+
+	/**
+	 * @param array<string, mixed> $before
+	 * @return array<int, string>
+	 */
+	private function delete_old_files( string $base, array $before ): array {
+		$gone = array();
+		foreach ( $this->files_of( $before ) as $rel ) {
 			$p = $base . '/' . $rel;
 			if ( is_file( $p ) && @unlink( $p ) ) {
 				$gone[] = $rel;

@@ -202,10 +202,20 @@ class Ovp_Module_Maintenance extends Ovp_Module_Base {
 			$row['before_bytes'] = $exists ? strlen( (string) $raw_before ) : 0;
 			$row['after_bytes']  = $del ? 0 : strlen( maybe_serialize( $new ) );
 			if ( $exists && strlen( (string) $raw_before ) <= 20000 ) {
-				$row['before'] = (string) $raw_before;
+				if ( OVP_Meta::is_redacted( $name ) ) {
+					$row['before_sha256'] = hash( 'sha256', (string) $raw_before ); // A secret: hash and before_bytes only.
+				} else {
+					$row['before'] = OVP_Meta::redact_cell( (string) $raw_before );
+				}
 			}
 			if ( ! $dry ) {
-				Ovp_Migrate_Util::snapshot_append( $batch, array( 'kind' => 'option_before', 'name' => $name, 'existed' => $exists, 'raw' => $raw_before ) );
+				$snap = OVP_Meta::snapshot_options( array( $name ) );
+				if ( $snap instanceof WP_Error ) {
+					$row['status'] = 'error:' . $snap->get_error_code() . ' (not changed)';
+					$rows[]        = $row;
+					continue;
+				}
+				$row['snapshot_id'] = $snap;
 				if ( $del ) {
 					delete_option( $name );
 				} elseif ( $exists ) {
@@ -213,6 +223,7 @@ class Ovp_Module_Maintenance extends Ovp_Module_Base {
 				} else {
 					add_option( $name, $new );
 				}
+				OVP_Meta::seal_options( $snap );
 				if ( in_array( $name, array( 'permalink_structure', 'category_base', 'tag_base' ), true ) ) {
 					$flush = true;
 				}
@@ -226,7 +237,6 @@ class Ovp_Module_Maintenance extends Ovp_Module_Base {
 			array(
 				'dry_run'  => $dry,
 				'batch'    => $batch,
-				'snapshot' => $dry ? null : 'uploads/mcp-bridge/backups/' . preg_replace( '/[^A-Za-z0-9_-]/', '', $batch ) . '.jsonl',
 				'items'    => $rows,
 			)
 		);
@@ -623,16 +633,12 @@ class Ovp_Module_Maintenance extends Ovp_Module_Base {
 			return $this->error( 'mcp_bridge_yoast_premium_inactive', 'Yoast SEO Premium redirect manager is not available.', 404 );
 		}
 		$batch  = isset( $body['batch'] ) ? (string) $body['batch'] : 'redirects-' . gmdate( 'Ymd\THis\Z' );
+		$snap   = null;
 		if ( ! $dry ) {
-			Ovp_Migrate_Util::snapshot_append(
-				$batch,
-				array(
-					'kind'    => 'redirects_before',
-					'base'    => get_option( 'wpseo-premium-redirects-base', null ),
-					'plain'   => get_option( 'wpseo-premium-redirects-export-plain', null ),
-					'regex'   => get_option( 'wpseo-premium-redirects-export-regex', null ),
-				)
-			);
+			$snap = OVP_Meta::snapshot_options( array( 'wpseo-premium-redirects-base', 'wpseo-premium-redirects-export-plain', 'wpseo-premium-redirects-export-regex' ) );
+			if ( $snap instanceof WP_Error ) {
+				return $snap;
+			}
 		}
 		$rows = array();
 		foreach ( $items as $item ) {
@@ -669,7 +675,10 @@ class Ovp_Module_Maintenance extends Ovp_Module_Base {
 			}
 			$rows[] = $row;
 		}
-		return $this->success( array( 'dry_run' => $dry, 'batch' => $batch, 'items' => $rows ) );
+		if ( null !== $snap ) {
+			OVP_Meta::seal_options( $snap );
+		}
+		return $this->success( array( 'dry_run' => $dry, 'batch' => $batch, 'snapshot_id' => $snap, 'items' => $rows ) );
 	}
 
 	/**

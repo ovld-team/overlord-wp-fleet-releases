@@ -5,12 +5,13 @@
  *   security/audit       T0  read-only checks; booleans and counts, never salt values or user lists
  *   security/integrity   T0  WordPress core files against api.wordpress.org checksums
  *   security/harden      T2  switch protections on or off (needs confirm=true)
- *   security/login-limit T2  failed-login lockout per client IP
+ *   security/login-limit T2  failed-login lockout per client address and user name
  *
  * Protections are stored in two options (ovp_security_hardening, ovp_login_limit) and applied by
  * hooks registered at plugin load (Ovp_Module_Security::hooks). Everything is reversible by
  * calling the same route again; deleting the plugin removes the options (uninstall.php, ovp_*).
- * The client IP is REMOTE_ADDR only; X-Forwarded-For is never trusted.
+ * The client address is REMOTE_ADDR only; X-Forwarded-For is never trusted. Behind a proxy that address is the
+ * proxy's, so the lockout cannot be turned on there.
  *
  * The checks and setters are public static methods (audit_report, integrity_report, apply_hardening,
  * apply_login_limit) shared by the signed REST routes and the wp-admin security page
@@ -27,6 +28,13 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 class Ovp_Module_Security extends Ovp_Module_Base {
+
+	/** Cloudflare, https://www.cloudflare.com/ips/ */
+	private const PROXY_RANGES = array(
+		'173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+		'197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13', '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+		'2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32', '2a06:98c0::/29', '2c0f:f248::/32',
+	);
 
 	/** Tier per tool, consumed by the route-table test. */
 	public const OVP_TIER = array(
@@ -90,7 +98,7 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 		if ( self::login_limit()['enabled'] ) {
 			add_filter( 'authenticate', array( __CLASS__, 'login_gate' ), 100, 2 );
 			add_action( 'wp_login_failed', array( __CLASS__, 'login_failed' ) );
-			add_action( 'wp_login', array( __CLASS__, 'login_ok' ) );
+			add_action( 'wp_login', array( __CLASS__, 'login_ok' ), 10, 2 );
 		}
 	}
 
@@ -136,9 +144,21 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 
 	/* ---------- login limiter ---------- */
 
-	private static function ip_key(): string {
+	/** One counter per address and user name: somebody else at the same address cannot lock you out. */
+	private static function limit_key( mixed $username ): string {
 		$ip = Ovp_Net::remote_addr();
-		return '' === $ip ? '' : substr( hash( 'sha256', $ip ), 0, 32 );
+		return '' === $ip ? '' : substr( hash( 'sha256', $ip . '|' . strtolower( trim( is_string( $username ) ? $username : '' ) ) ), 0, 32 );
+	}
+
+	/** Does REMOTE_ADDR belong to a proxy, so that all visitors share it? */
+	public static function behind_proxy(): bool {
+		foreach ( array( 'HTTP_X_FORWARDED_FOR', 'HTTP_FORWARDED', 'HTTP_X_REAL_IP', 'HTTP_CF_CONNECTING_IP', 'HTTP_TRUE_CLIENT_IP' ) as $h ) {
+			if ( ! empty( $_SERVER[ $h ] ) ) {
+				$ip = Ovp_Net::remote_addr();
+				return Ovp_Net::is_blocked_ip( $ip ) || Ovp_Net::in_ranges( $ip, self::PROXY_RANGES );
+			}
+		}
+		return false;
 	}
 
 	public static function is_locked( string $key ): bool {
@@ -146,14 +166,14 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 	}
 
 	/**
-	 * Runs after every other authenticate filter: a locked IP fails even with the right password.
+	 * Runs after every other authenticate filter: a locked address and user name fail even with the right password.
 	 *
 	 * @param mixed $user
 	 * @return mixed
 	 */
 	public static function login_gate( $user, $username = '' ) {
 		$lim = self::login_limit();
-		if ( $lim['enabled'] && self::is_locked( self::ip_key() ) ) {
+		if ( $lim['enabled'] && self::is_locked( self::limit_key( $username ) ) ) {
 			return new WP_Error( 'ovp_login_locked', 'Too many failed login attempts. Try again later.' );
 		}
 		return $user;
@@ -161,7 +181,7 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 
 	public static function login_failed( $username = '' ): void {
 		$lim = self::login_limit();
-		$key = self::ip_key();
+		$key = self::limit_key( $username );
 		if ( ! $lim['enabled'] || '' === $key || self::is_locked( $key ) ) {
 			return;
 		}
@@ -175,10 +195,13 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 		set_transient( 'ovp_ll_cnt_' . $key, $n, $ttl );
 	}
 
-	public static function login_ok( $login = '' ): void {
-		$key = self::ip_key();
-		if ( '' !== $key ) {
-			delete_transient( 'ovp_ll_cnt_' . $key );
+	/** Clears the counters of both names a user can log in with. */
+	public static function login_ok( $login = '', $user = null ): void {
+		foreach ( array( $login, $user instanceof WP_User ? $user->user_email : $login ) as $name ) {
+			$key = self::limit_key( $name );
+			if ( '' !== $key ) {
+				delete_transient( 'ovp_ll_cnt_' . $key );
+			}
 		}
 	}
 
@@ -238,7 +261,7 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 			? self::add( $c, 'wp_version', 'ok', 'WordPress ' . $wp_version . ' has no pending core update.' )
 			: self::add( $c, 'wp_version', 'warn', 'WordPress ' . $wp_version . ' is installed; ' . $new . ' is available.' );
 
-		version_compare( PHP_VERSION, '8.1', '>=' )
+		version_compare( PHP_VERSION, '8.3', '>=' )
 			? self::add( $c, 'php_version', 'ok', 'PHP ' . PHP_VERSION . ' is still supported.' )
 			: self::add( $c, 'php_version', 'fail', 'PHP ' . PHP_VERSION . ' no longer receives security fixes.' );
 
@@ -322,9 +345,13 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 			: self::add( $c, 'plugins', 'warn', count( $out_pl ) . ' plugin(s) have an update available.' );
 
 		$ll = self::login_limit();
-		$ll['enabled']
-			? self::add( $c, 'login_limit', 'ok', 'Failed logins lock a client out after ' . $ll['max_attempts'] . ' attempts for ' . $ll['lockout_minutes'] . ' minutes.' )
-			: self::add( $c, 'login_limit', 'warn', 'Failed-login lockout is off (login_limit_set can turn it on).' );
+		if ( ! $ll['enabled'] ) {
+			self::add( $c, 'login_limit', 'warn', 'Failed-login lockout is off (login_limit_set can turn it on).' );
+		} elseif ( self::behind_proxy() ) {
+			self::add( $c, 'login_limit', 'warn', 'Failed-login lockout is on, but this site is behind a proxy: all visitors share one address, so a bot can lock a user name for everyone. Turn it off and limit logins at the proxy.' );
+		} else {
+			self::add( $c, 'login_limit', 'ok', 'Failed logins lock an address out of a user name after ' . $ll['max_attempts'] . ' attempts for ' . $ll['lockout_minutes'] . ' minutes.' );
+		}
 
 		$n = array( 'ok' => 0, 'warn' => 0, 'fail' => 0 );
 		foreach ( $c as $row ) {
@@ -506,6 +533,9 @@ class Ovp_Module_Security extends Ovp_Module_Base {
 		}
 		if ( ! array_key_exists( 'enabled', $body ) && ! array_key_exists( 'max_attempts', $body ) && ! array_key_exists( 'lockout_minutes', $body ) ) {
 			return self::fail( 'mcp_bridge_invalid_payload', 'Provide enabled, max_attempts or lockout_minutes.', 400 );
+		}
+		if ( true === ( $body['enabled'] ?? null ) && self::behind_proxy() ) {
+			return self::fail( 'ovp_login_limit_proxy', 'This site is behind a proxy: all visitors arrive with its address, so the lockout would let a bot lock out everyone. Limit logins at the proxy.', 409 );
 		}
 		update_option( self::LIMIT_OPTION, $cur, false );
 		return $cur + array( 'applies_from' => 'the next request' );
